@@ -1,0 +1,7 @@
+mcp==2.3.0
+pypdf==7.2.0
+fonttools==4.69.1
+pillow==13.0.0
+# 스캔 PDF OCR (macOS 전용). 없으면 OCR만 꺼지고 나머지는 동작
+pypdfium2==5.15.2
+pyobjc-framework-Vision==13.1; sys_platform == "darwin"

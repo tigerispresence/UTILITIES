@@ -1,1 +1,13 @@
 # UTILITIES
+
+## MCP 서버
+
+로컬 문서를 AI(Claude 등)가 적은 토큰으로 읽도록 하는 stdio MCP 서버. 파일은 PC 밖으로 나가지 않고,
+`*_ALLOWED_DIRS` 로 지정한 폴더 밖은 거부한다. OCR은 macOS Vision을 쓴다 (한국어·영어).
+
+| 폴더 | 도구 |
+|---|---|
+| [pptx-mcp](pptx-mcp/) | `list_pptx` · `pptx_outline` · `read_pptx` · `ocr_pptx` · `pptx_notes` · `search_pptx` · `diff_pptx` |
+| [pdf-mcp](pdf-mcp/) | `list_pdf` · `pdf_outline` · `read_pdf` · `ocr_pdf` · `search_pdf` · `diff_pdf` · `extract_pdf_images` |
+
+설치와 등록 방법은 각 폴더의 `SETUP.md` 참고.
