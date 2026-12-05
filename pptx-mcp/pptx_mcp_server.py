@@ -26,6 +26,7 @@ import hashlib
 import io
 import os
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -37,18 +38,19 @@ try:
 except ModuleNotFoundError:
     from mcp.server.fastmcp import FastMCP as _Server  # mcp < 2.0
 
-# 그림 속 글자 OCR은 macOS Vision 프레임워크를 쓴다. 없으면 OCR 기능만 꺼진다.
+# 그림 속 글자 OCR 엔진은 OS에 맞게 자동으로 고른다 (같은 폴더의 ocr_backends.py).
+# 엔진이 하나도 없으면 OCR 기능만 꺼진다.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
-    import objc
-    import Vision
-    from Foundation import NSData
     from PIL import Image as PILImage
 
-    OCR_AVAILABLE = True
-except ImportError:
-    OCR_AVAILABLE = False
+    import ocr_backends
 
-mcp = _Server("pptx-reader", version="1.3.0")
+    OCR_IMPORTED = True
+except ImportError:
+    OCR_IMPORTED = False
+
+mcp = _Server("pptx-reader", version="1.4.0")
 
 MAX_FILE_MB = 100
 MAX_CHARS_PER_SLIDE = 4000
@@ -57,7 +59,6 @@ MAX_SEARCH_HITS = 50
 SIMILAR_THRESHOLD = 0.6  # list_pptx에서 "비슷한 파일"로 표시할 줄 단위 겹침 비율
 MAX_OCR_IMAGES_PER_CALL = 40
 OCR_MIN_EDGE = 100  # 긴 변이 이보다 작은 그림(아이콘 등)은 OCR하지 않는다
-OCR_LANGUAGES = ["ko-KR", "en-US"]
 
 _ocr_cache: dict[str, str] = {}  # 그림 바이트 해시 → OCR 결과. 같은 그림을 다시 읽지 않는다.
 
@@ -154,43 +155,15 @@ def _parse_slides(spec: str, total: int) -> list[int]:
     return [n for n in picked if 1 <= n <= total and not (n in seen or seen.add(n))]
 
 
-def _vision_ocr(png: bytes) -> str:
-    """PNG 이미지에서 macOS Vision으로 글자를 인식해 위→아래, 왼쪽→오른쪽 순서로 돌려준다."""
-    with objc.autorelease_pool():
-        data = NSData.dataWithBytes_length_(png, len(png))
-        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
-        request = Vision.VNRecognizeTextRequest.alloc().init()
-        request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-        request.setRecognitionLanguages_(OCR_LANGUAGES)
-        request.setUsesLanguageCorrection_(True)
-        ok, err = handler.performRequests_error_([request], None)
-        if not ok:
-            raise RuntimeError(str(err))
+def _ocr_ready() -> bool:
+    return OCR_IMPORTED and ocr_backends.available()
 
-        # boundingBox는 왼쪽 아래가 원점인 0~1 좌표다.
-        boxes = []
-        for obs in request.results() or []:
-            candidates = obs.topCandidates_(1)
-            if not candidates:
-                continue
-            box = obs.boundingBox()
-            boxes.append((
-                box.origin.y + box.size.height / 2,
-                box.size.height,
-                box.origin.x,
-                str(candidates[0].string()),
-            ))
 
-    # 세로 중심이 가까운 조각은 같은 줄로 묶는다.
-    lines: list[list[tuple[float, str]]] = []
-    line_y = line_h = 0.0
-    for cy, h, x, text in sorted(boxes, key=lambda b: -b[0]):
-        if lines and abs(line_y - cy) < max(line_h, h) * 0.5:
-            lines[-1].append((x, text))
-        else:
-            lines.append([(x, text)])
-            line_y, line_h = cy, h
-    return "\n".join(" ".join(t for _, t in sorted(line)) for line in lines).strip()
+def _ocr_status() -> str:
+    """OCR을 못 쓸 때 보여줄 이유와 설치 방법."""
+    if not OCR_IMPORTED:
+        return "OCR을 쓸 수 없습니다: pillow가 설치되지 않았습니다 (pip install -r requirements.txt)."
+    return ocr_backends.status()
 
 
 def _pictures(shapes):
@@ -239,9 +212,7 @@ def _ocr_picture(shape) -> str | None:
         bg = PILImage.new("RGB", img.size, "white")
         bg.paste(img, mask=img.getchannel("A"))
         img = bg
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    text = _vision_ocr(buf.getvalue())
+    text = ocr_backends.recognize(img)
     if len(_ocr_cache) > 500:
         _ocr_cache.clear()
     _ocr_cache[key] = text
@@ -259,7 +230,7 @@ def _shape_text(shape, ocr: bool = False) -> str:
                 parts.append(inner_text)
         return "\n".join(parts)
 
-    if ocr and OCR_AVAILABLE:
+    if ocr and _ocr_ready():
         try:
             shape.image
             is_picture = True
@@ -510,7 +481,7 @@ def read_pptx(
     slide_list = list(prs.slides)
     notes_hidden = 0
     picture_slides: list[int] = []
-    use_ocr = ocr and OCR_AVAILABLE
+    use_ocr = ocr and _ocr_ready()
     used = 0
     rest: list[int] = []
     for n, i in enumerate(wanted):
@@ -540,8 +511,8 @@ def read_pptx(
         )
     if notes_hidden:
         out.append(f"※ 노트가 있는 슬라이드 {notes_hidden}장 (include_notes=True 또는 pptx_notes로 확인)")
-    if ocr and not OCR_AVAILABLE:
-        out.append("※ OCR 모듈(pyobjc-framework-Vision)이 설치되지 않아 그림 속 글자는 읽지 못했습니다.")
+    if ocr and not use_ocr:
+        out.append("※ 그림 속 글자는 읽지 못했습니다. " + _ocr_status())
     elif picture_slides:
         nums = ",".join(map(str, picture_slides))
         out.append(f"※ 그림이 있는 슬라이드: {nums} — 그림 속 글자는 ocr_pptx(slides=\"{nums}\")로 읽을 수 있음")
@@ -551,6 +522,8 @@ def read_pptx(
 @mcp.tool()
 def ocr_pptx(path: str, slides: str = "", min_size: int = OCR_MIN_EDGE) -> str:
     """슬라이드에 들어 있는 그림(스크린샷·붙여넣은 도표·스캔 이미지 등) 속 글자만 OCR한다 (한국어·영어).
+
+    OCR 엔진은 OS에 맞게 자동 선택된다 (macOS Vision / Windows OCR / RapidOCR / Tesseract).
 
     read_pptx는 텍스트 상자만 읽으므로, 그림으로 들어간 글자는 이 도구로 읽는다.
     같은 그림이 여러 슬라이드에 반복되면(로고 등) 한 번만 보여준다.
@@ -563,8 +536,8 @@ def ocr_pptx(path: str, slides: str = "", min_size: int = OCR_MIN_EDGE) -> str:
     Returns:
         슬라이드별 그림 이름·크기와 OCR 텍스트. 글자가 없는 그림은 개수만 표시.
     """
-    if not OCR_AVAILABLE:
-        return "OCR 모듈(pyobjc-framework-Vision, pillow)이 설치되지 않았습니다."
+    if not _ocr_ready():
+        return _ocr_status()
     try:
         file_path, prs = _open(path)
     except ValueError as exc:
@@ -577,7 +550,7 @@ def ocr_pptx(path: str, slides: str = "", min_size: int = OCR_MIN_EDGE) -> str:
         return f"slides 형식이 잘못됐습니다: '{slides}'. 예: \"2,5,7\" 또는 \"3-6\""
 
     slide_list = list(prs.slides)
-    out = [f"# {file_path.name} — 그림 OCR", ""]
+    out = [f"# {file_path.name} — 그림 OCR ({ocr_backends.backend_name()})", ""]
     seen: dict[str, int] = {}  # 그림 해시 → 처음 나온 슬라이드
     done = no_text = small = repeated = failed = 0
     stopped_at = None

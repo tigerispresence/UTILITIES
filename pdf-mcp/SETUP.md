@@ -1,10 +1,13 @@
-# PDF MCP 서버 (macOS)
+# PDF MCP 서버 (macOS · Windows · Linux)
 
 ## 설치
 
     cd /path/to/UTILITIES/pdf-mcp
     /opt/homebrew/bin/python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
+
+Windows는 `.venv\Scripts\pip install -r requirements.txt`, 서버 실행 파일은 `.venv\Scripts\python.exe` 입니다.
+Linux에는 Claude 앱이 없으므로 Claude Code로 등록합니다.
 
 ## 등록
 
@@ -35,7 +38,7 @@ Claude 앱은 완전히 종료(Cmd+Q) 후 재실행해야 반영됩니다.
 - pdf_outline: 메타데이터 + 북마크 목차 (없으면 페이지별 첫 줄)
 - read_pdf: 페이지 범위 텍스트 추출 (한 번에 최대 50쪽, 응답 최대 max_chars=30000자 —
   넘으면 페이지 단위로 멈추고 이어 읽을 start를 알려줌).
-  텍스트 레이어가 없는 페이지는 자동으로 OCR (한 번에 최대 20쪽, 제목에 "(OCR)" 표시)
+  텍스트 레이어가 없는 페이지는 자동으로 OCR (한 번에 최대 20쪽, 제목에 "(OCR · 엔진)" 표시)
 - ocr_pdf: 텍스트 레이어를 무시하고 강제 OCR (한 번에 최대 20쪽).
   텍스트가 깨져 나오거나 그림 속 글자를 읽어야 할 때
 - search_pdf(query, path): 파일 또는 폴더 전체 검색 → 페이지당 한 줄. 사본 파일은 건너뜀.
@@ -55,9 +58,28 @@ Claude 앱은 완전히 종료(Cmd+Q) 후 재실행해야 반영됩니다.
 - PDF_ALLOWED_DIRS 밖의 경로는 거부합니다.
 - 열기 암호가 걸린 PDF는 열지 않습니다 (권한 제한만 있는 PDF는 읽음).
 
-## OCR
+## OCR (OS별 자동 선택)
 
-- macOS 내장 Vision 프레임워크 사용 (한국어 ko-KR + 영어 en-US). 모든 처리는 이 Mac 안에서만 이뤄집니다.
-- 페이지당 약 0.5~2초. macOS에서 처음 OCR할 때만 인식 모델 준비로 수십 초 걸릴 수 있습니다.
-- 위첨자·작은 글씨·저해상도 스캔은 오인식이 있을 수 있습니다. 중요한 숫자는 원본과 대조하세요.
-- OCR 패키지가 없으면 서버는 OCR 없이 텍스트 레이어만 읽습니다.
+같은 폴더의 `ocr_backends.py`가 실행 중인 OS를 보고, 설치되어 동작하는 첫 엔진을 고릅니다.
+
+| OS | 시도 순서 |
+|---|---|
+| macOS | Vision → RapidOCR → Tesseract |
+| Windows | Windows OCR → RapidOCR → Tesseract |
+| Linux | RapidOCR → Tesseract |
+
+- `requirements.txt`가 OS에 맞는 엔진만 설치합니다 (macOS: Vision / Windows: Windows OCR + RapidOCR / Linux: RapidOCR).
+- Windows OCR은 한국어 OCR 언어 팩이 있어야 씁니다 (없으면 RapidOCR로 넘어감). 관리자 PowerShell:
+  `Add-WindowsCapability -Online -Name "Language.OCR~~~ko-KR~0.0.1.0"`
+- RapidOCR은 처음 OCR할 때 한국어 모델을 내려받습니다 (인터넷 한 번 필요). 작은 한글을 위해 이미지를 키워 읽으므로
+  Vision보다 느립니다 (페이지당 1~3초).
+- Linux의 RapidOCR(onnxruntime)은 glibc 2.28 이상이 필요합니다 (Ubuntu 20.04+, Debian 10+, RHEL 8+).
+- Tesseract(선택): Tesseract와 한국어 데이터 설치 (예: `apt install tesseract-ocr tesseract-ocr-kor`) 후 `pip install pytesseract`.
+  실행 파일이 PATH에 없으면 `TESSERACT_CMD`에 경로 지정.
+- 엔진 강제: 환경변수 `OCR_BACKEND=vision|windows|rapidocr|tesseract` (Claude Code 등록 시 `-e OCR_BACKEND=...`).
+- 결과에 쓴 엔진이 표시됩니다: `## p.1 (OCR · vision)`, `# deck.pptx — 그림 OCR (rapidocr)`.
+- 엔진이 하나도 없으면 OCR만 꺼지고, 이유와 설치 방법을 결과에 알려줍니다.
+- 처음 OCR할 때 엔진 준비 시간이 걸릴 수 있습니다 (macOS Vision은 최초 1회 수십 초, RapidOCR은 모델 다운로드).
+- 위첨자·작은 글씨·저해상도 스캔, 표·도표는 오인식이 있을 수 있습니다. 중요한 숫자는 원본과 대조하세요.
+- 검증 상태 (2026-12-05): macOS Vision · RapidOCR은 실제 문서로 확인. Windows OCR · Tesseract는 코드만 있고
+  해당 OS에서 아직 실행해 보지 않았습니다 (Windows OCR 코드는 winrt 패키지의 API 정의와 대조함).

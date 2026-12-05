@@ -1,5 +1,15 @@
 mcp==2.3.0
 python-pptx==1.0.2
 pillow==13.0.0
-# 그림 OCR (macOS 전용). 없으면 OCR만 꺼지고 나머지는 동작
+# OCR 엔진 — OS에 맞는 것만 설치된다 (ocr_backends.py가 자동 선택, SETUP.md의 OCR 절 참고)
 pyobjc-framework-Vision==13.1; sys_platform == "darwin"
+winrt-runtime>=3.0; sys_platform == "win32"
+winrt-Windows.Foundation>=3.0; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=3.0; sys_platform == "win32"
+winrt-Windows.Globalization>=3.0; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging>=3.0; sys_platform == "win32"
+winrt-Windows.Media.Ocr>=3.0; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=3.0; sys_platform == "win32"
+rapidocr==3.10.0; sys_platform != "darwin"
+onnxruntime==1.32.0; sys_platform != "darwin"
+# 선택: Tesseract를 쓰려면 Tesseract 프로그램 설치 후 pip install pytesseract
