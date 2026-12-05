@@ -4,6 +4,9 @@
 파일 내용은 이 프로세스가 실행되는 PC를 벗어나지 않고,
 AI에게는 이 서버가 반환하기로 한 텍스트만 전달됩니다.
 
+만들기: 논리 회로 넷리스트(구조적 Verilog·JSON) → 게이트 기호 회로도, PowerPoint 슬라이드 → Visio 페이지.
+간이 미리보기 PNG로 결과를 눈으로 확인할 수 있다.
+
 다이어그램을 그림이 아니라 구조로 돌려준다: 도형(글자·종류·도형 데이터), 컨테이너/스윔레인 소속,
 연결선(A → B : 라벨). 그림으로 보는 것보다 토큰이 훨씬 적고, 흐름을 그대로 따라갈 수 있다.
 vsdx 내부 XML을 직접 읽으므로 Visio가 없어도(macOS·Linux 포함) 동작한다.
@@ -40,9 +43,9 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 try:
-    from mcp.server.mcpserver import MCPServer as _Server  # mcp >= 2.0
+    from mcp.server.mcpserver import Image, MCPServer as _Server  # mcp >= 2.0
 except ModuleNotFoundError:
-    from mcp.server.fastmcp import FastMCP as _Server  # mcp < 2.0
+    from mcp.server.fastmcp import FastMCP as _Server, Image  # mcp < 2.0
 
 # 다이어그램에 붙여 넣은 그림 속 글자 OCR 엔진은 OS에 맞게 자동으로 고른다 (같은 폴더의 ocr_backends.py).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -55,7 +58,7 @@ try:
 except ImportError:
     OCR_IMPORTED = False
 
-mcp = _Server("visio-reader", version="1.0.0")
+mcp = _Server("visio-reader", version="1.1.0")
 
 EXTS = (".vsdx", ".vsdm")
 LEGACY_EXTS = (".vsd", ".vss", ".vst")
@@ -937,6 +940,147 @@ def ocr_visio(path: str, pages: str = "", min_size: int = OCR_MIN_EDGE) -> str:
     elif skipped:
         lines.append(f"\n※ 작거나 열 수 없는 그림(EMF 등) {skipped}개는 건너뛰었습니다.")
     return _clean("\n".join(lines))
+
+
+# ---------------------------------------------------------------- 만들기 (넷리스트·PPTX → vsdx)
+
+def _out_path(save_path: str, overwrite: bool) -> Path:
+    out = _resolve(save_path)
+    if out.suffix.lower() != ".vsdx":
+        raise ValueError("저장 파일 이름은 .vsdx로 끝나야 합니다.")
+    if not out.parent.is_dir():
+        raise ValueError(f"저장할 폴더가 없습니다: {out.parent}")
+    if out.exists() and not overwrite:
+        raise ValueError(f"이미 있는 파일입니다: {out.name} — 덮어쓰려면 overwrite=true")
+    return out
+
+
+def _check_glue(out: Path, expected: list[tuple[int, int]]) -> str:
+    """저장한 파일을 다시 읽어 연결선이 의도한 도형끼리 붙어 있는지 확인한다."""
+    doc = _load(out)
+    got = Counter((e.get("begin"), e.get("end")) for e in doc.pages[0].ends.values())
+    want = Counter((str(a), str(b)) for a, b in expected)
+    missing = sum((want - got).values())
+    extra = sum((got - want).values())
+    if not missing and not extra:
+        return f"자체 확인: 다시 읽은 연결 {sum(got.values())}개가 넷리스트와 모두 일치"
+    return f"자체 확인: 불일치 — 빠진 연결 {missing}, 예상 밖 연결 {extra} (버그일 수 있으니 알려주세요)"
+
+
+@mcp.tool()
+def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_nets: bool = False,
+                           overwrite: bool = False) -> str:
+    """논리 회로 넷리스트로 Visio 회로도(.vsdx)를 만든다. 게이트 기호(AND·OR·NAND·NOR·XOR·XNOR·NOT·BUF),
+    D 플립플롭·래치·2:1 MUX, 그 밖의 셀은 핀 이름 상자로 그리고, 선은 모두 게이트 핀(연결점)에 붙인다
+    (Visio에서 게이트를 옮겨도 선이 따라온다). 신호는 왼쪽→오른쪽, 되먹임은 위·아래로 돌린다.
+
+    그림(회로도 이미지)에서 옮길 때: 먼저 그림을 보고 넷리스트를 쓰고, 사용자에게 확인받은 뒤 이 도구를 쓴다.
+
+    Args:
+        netlist: 넷리스트 텍스트, 또는 .v/.json 파일 경로.
+            구조적 Verilog 예: "module fa(input A, input B, input Ci, output S, output Co); wire n1,n2,n3;
+              xor U1(n1, A, B); xor U2(S, n1, Ci); and U3(n2, n1, Ci); and U4(n3, A, B); or U5(Co, n2, n3); endmodule"
+              기본 게이트는 (출력, 입력...) 순서, 셀은 .핀(넷) 이름 연결 (예: DFF U7(.D(d), .CK(clk), .Q(q))).
+            JSON 예: {"name": "fa", "inputs": ["A","B"], "outputs": ["Y"],
+              "cells": [{"name": "U1", "type": "nand", "inputs": ["A","B"], "output": "Y"},
+                        {"name": "F1", "type": "dff", "pins": {"D": "Y", "CLK": "clk", "Q": "q"}}]}
+        save_path: 저장할 .vsdx 경로 (허용 폴더 안).
+        title: 문서 제목 (비우면 모듈 이름).
+        label_nets: 선마다 넷 이름 글자를 붙인다 (기본은 도형 데이터에만 저장).
+        overwrite: 같은 이름 파일이 있으면 덮어쓴다.
+    """
+    try:
+        import schematic
+        import vsdx_writer
+        src = netlist.strip()
+        if src and "\n" not in src and src.lower().endswith((".v", ".sv", ".json", ".txt")):
+            src = _resolve(src).read_text(encoding="utf-8", errors="replace")
+        out = _out_path(save_path, overwrite)
+        nl = schematic.parse(src)
+        if not nl.cells:
+            why = "\n".join(f"- {w}" for w in nl.warnings[:10])
+            return "넷리스트에서 셀(게이트)을 찾지 못했습니다. 형식 예시는 도구 설명을 보세요." + (f"\n{why}" if why else "")
+        page, info = schematic.build_page(nl, title or nl.name, label_nets)
+        vsdx_writer.save([page], str(out), title or nl.name)
+    except (ValueError, OSError) as exc:
+        return str(exc)
+    except ImportError as exc:
+        return f"필요한 패키지가 없습니다: {exc} — pip install -r requirements.txt"
+    w, h = info["size"]
+    kinds = ", ".join(f"{k} {n}" for k, n in sorted(info["kinds"].items()))
+    lines = [f"저장: {out}",
+             f"셀 {info['cells']}개 ({kinds}) · 입력 {info['inputs']} · 출력 {info['outputs']} · 넷 {info['nets']} · "
+             f"선 {info['wires']} · 갈림점 {info['dots']} · 되먹임 {info['feedback']} · 페이지 {w:.1f}×{h:.1f}in",
+             _check_glue(out, [(a, b) for a, b, _ in info["expected"]])]
+    if info["warnings"]:
+        lines.append("경고:\n" + "\n".join(f"- {x}" for x in info["warnings"][:30]))
+    lines.append("모양 확인: preview_visio로 미리보기를 볼 수 있습니다.")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def pptx_to_visio(path: str, save_path: str, slides: str = "", overwrite: bool = False) -> str:
+    """PowerPoint(.pptx)에 그린 도형을 Visio(.vsdx)로 옮긴다. 슬라이드 하나 → 페이지 하나.
+    위치·크기·회전·채움·선·글자, 기본 도형과 자유형 모양, 그림, 그룹(풀어서)을 옮기고,
+    도형에 붙은 연결선은 Visio에서도 같은 위치에 붙인다. 표·차트·SmartArt는 건너뛰고 알려준다.
+
+    Args:
+        path: .pptx 경로.
+        save_path: 저장할 .vsdx 경로 (허용 폴더 안).
+        slides: "1,3" 또는 "2-4". 비우면 전부.
+        overwrite: 같은 이름 파일이 있으면 덮어쓴다.
+    """
+    try:
+        import pptx_convert
+        import vsdx_writer
+        src = _resolve(path)
+        if src.suffix.lower() != ".pptx" or not src.is_file():
+            return f".pptx 파일이 아닙니다: {src.name}"
+        out = _out_path(save_path, overwrite)
+        chosen = None
+        if slides.strip():
+            chosen = []
+            for part in slides.split(","):
+                a, _, b = part.strip().partition("-")
+                chosen += list(range(int(a), int(b or a) + 1))
+        pages, st = pptx_convert.convert(str(src), chosen)
+        vsdx_writer.save(pages, str(out), src.stem)
+    except (ValueError, OSError) as exc:
+        return str(exc)
+    except ImportError as exc:
+        return f"필요한 패키지가 없습니다: {exc} — pip install -r requirements.txt"
+    except Exception as exc:  # 손상된 pptx 등
+        return f"변환하지 못했습니다: {type(exc).__name__}: {exc}"
+    lines = [f"저장: {out}",
+             f"페이지 {st['pages']} · 도형 {st['shapes']} · 그림 {st['pictures']} · 연결선 {st['connectors']} "
+             f"(도형에 붙은 끝 {st['glued']}) · 건너뜀 {st['skipped']}"]
+    if st["warnings"]:
+        lines.append("경고:\n" + "\n".join(f"- {x}" for x in st["warnings"][:30]))
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def preview_visio(path: str, page: int = 1, max_px: int = 1400) -> list:
+    """Visio 페이지를 간이 렌더링한 PNG 미리보기. 만든 결과를 눈으로 확인할 때 쓴다.
+    Visio 화면과 똑같지는 않다 (테마 색·그림자·일부 곡선은 근사). 내용 파악은 read_visio가 토큰이 훨씬 적다.
+
+    Args:
+        path: .vsdx 경로.
+        page: 페이지 번호 (1부터).
+        max_px: 긴 변 최대 픽셀 (400~2400).
+    """
+    try:
+        import vsdx_preview
+        file_path = _resolve(path)
+        if not file_path.is_file():
+            return [f"파일이 없습니다: {file_path.name}"]
+        img, name = vsdx_preview.render(str(file_path), page, max(400, min(int(max_px), 2400)))
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:
+        return [f"미리보기를 만들지 못했습니다: {exc}"]
+    buf = io.BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    return [f"{file_path.name} p.{page} {name} (간이 미리보기 {img.width}×{img.height})",
+            Image(data=buf.getvalue(), format="png")]
 
 
 @mcp.prompt()
