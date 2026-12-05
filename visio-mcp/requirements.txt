@@ -1,5 +1,8 @@
 mcp==2.3.0
 pillow==13.0.0
+# 만들기 도구: vsdx(Visio 템플릿 파일 — Visio가 저장한 빈 문서의 스타일·연결선 마스터를 씀), python-pptx(PPTX 읽기)
+vsdx==0.6.1
+python-pptx==1.0.2
 # Python 3.11 이상 필요 (pillow·fonttools·onnxruntime 최신판이 3.10을 지원하지 않음)
 # OCR 엔진 — OS에 맞는 것만 설치된다 (ocr_backends.py가 자동 선택, SETUP.md의 OCR 절 참고)
 pyobjc-framework-Vision==13.1; sys_platform == "darwin"
