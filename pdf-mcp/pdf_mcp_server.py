@@ -60,7 +60,7 @@ try:
 except ImportError:
     OCR_IMPORTED = False
 
-mcp = _Server("pdf-reader", version="1.4.0")
+mcp = _Server("pdf-reader", version="1.4.1")
 
 MAX_FILE_MB = 200
 MAX_PAGES_PER_CALL = 50
@@ -245,7 +245,7 @@ def _fingerprint(path: Path) -> dict:
 
 def _load_index() -> dict:
     try:
-        return json.loads(INDEX_PATH.read_text())
+        return json.loads(INDEX_PATH.read_text(encoding="utf-8"))
     except Exception:
         return {}
 
@@ -254,7 +254,8 @@ def _save_index(index: dict) -> None:
     try:
         INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = INDEX_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(index, ensure_ascii=False))
+        # Windows 기본 인코딩(cp949 등)으로는 일부 한글·기호를 못 쓰므로 UTF-8로 고정한다.
+        tmp.write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
         tmp.replace(INDEX_PATH)
     except Exception:
         pass  # 캐시 저장 실패는 다음 호출이 조금 느려질 뿐이다.
@@ -350,7 +351,7 @@ def list_pdf(directory: str = "~/Downloads") -> str:
             recs.append(rec)
         if changed:
             # 이 폴더에서 지워졌거나 바뀐 파일의 옛 항목은 버린다.
-            prefix = f"{base}/"
+            prefix = os.path.join(str(base), "")  # Windows는 "\\" 구분자
             for key in list(index):
                 if key.startswith(prefix) and key not in live:
                     del index[key]

@@ -50,7 +50,7 @@ try:
 except ImportError:
     OCR_IMPORTED = False
 
-mcp = _Server("pptx-reader", version="1.4.0")
+mcp = _Server("pptx-reader", version="1.4.1")
 
 MAX_FILE_MB = 100
 MAX_CHARS_PER_SLIDE = 4000
@@ -132,7 +132,9 @@ def _search_pattern(needle: str) -> re.Pattern:
 def _pptx_files(base: Path) -> list[Path]:
     """폴더의 PPTX 파일을 최신 수정순으로. Office 임시 파일(~$)은 뺀다."""
     return sorted(
-        (p for p in base.glob("*.pptx") if not p.name.startswith("~$")),
+        # 확장자는 대소문자 무시 (macOS·Linux의 glob은 Deck.PPTX를 놓친다)
+        (p for p in base.iterdir()
+         if p.suffix.lower() == ".pptx" and not p.name.startswith("~$") and p.is_file()),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
