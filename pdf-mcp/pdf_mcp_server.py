@@ -27,6 +27,7 @@ import io
 import json
 import os
 import re
+import sys
 import threading
 import time
 from datetime import datetime
@@ -47,18 +48,19 @@ try:
 except ImportError:
     PIL_AVAILABLE = False
 
-# OCR은 macOS Vision 프레임워크를 쓴다. 없으면 OCR 없이 텍스트 레이어만 읽는다.
+# OCR 엔진은 OS에 맞게 자동으로 고른다 (같은 폴더의 ocr_backends.py). 페이지 렌더링은 pypdfium2.
+# 엔진이 하나도 없으면 OCR 없이 텍스트 레이어만 읽는다.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
-    import objc
     import pypdfium2 as pdfium
-    import Vision
-    from Foundation import NSData
 
-    OCR_AVAILABLE = True
+    import ocr_backends
+
+    OCR_IMPORTED = True
 except ImportError:
-    OCR_AVAILABLE = False
+    OCR_IMPORTED = False
 
-mcp = _Server("pdf-reader", version="1.3.0")
+mcp = _Server("pdf-reader", version="1.4.0")
 
 MAX_FILE_MB = 200
 MAX_PAGES_PER_CALL = 50
@@ -76,7 +78,6 @@ MAX_IMAGES_RETURNED = 6
 MAX_IMAGE_EDGE = 1568  # AI에게 보여줄 때 긴 변 최대 픽셀. 저장 파일은 원본 크기
 DEFAULT_IMAGE_DIR = "~/Downloads/pdf_images"
 OCR_SCALE = 3.0  # 72dpi 기준 배율. 3.0 ≈ 216dpi
-OCR_LANGUAGES = ["ko-KR", "en-US"]
 
 _pdfium_lock = threading.Lock()  # pdfium은 스레드 안전하지 않다.
 _index_lock = threading.Lock()
@@ -259,56 +260,26 @@ def _save_index(index: dict) -> None:
         pass  # 캐시 저장 실패는 다음 호출이 조금 느려질 뿐이다.
 
 
-def _vision_ocr(png: bytes) -> str:
-    """PNG 이미지에서 macOS Vision으로 글자를 인식해 위→아래, 왼쪽→오른쪽 순서로 돌려준다."""
-    with objc.autorelease_pool():
-        data = NSData.dataWithBytes_length_(png, len(png))
-        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
-        request = Vision.VNRecognizeTextRequest.alloc().init()
-        request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-        request.setRecognitionLanguages_(OCR_LANGUAGES)
-        request.setUsesLanguageCorrection_(True)
-        ok, err = handler.performRequests_error_([request], None)
-        if not ok:
-            raise RuntimeError(str(err))
+def _ocr_ready() -> bool:
+    return OCR_IMPORTED and PIL_AVAILABLE and ocr_backends.available()
 
-        # boundingBox는 왼쪽 아래가 원점인 0~1 좌표다.
-        boxes = []
-        for obs in request.results() or []:
-            candidates = obs.topCandidates_(1)
-            if not candidates:
-                continue
-            box = obs.boundingBox()
-            boxes.append((
-                box.origin.y + box.size.height / 2,
-                box.size.height,
-                box.origin.x,
-                str(candidates[0].string()),
-            ))
 
-    # 세로 중심이 가까운 조각은 같은 줄로 묶는다.
-    lines: list[list[tuple[float, str]]] = []
-    line_y = line_h = 0.0
-    for cy, h, x, text in sorted(boxes, key=lambda b: -b[0]):
-        if lines and abs(line_y - cy) < max(line_h, h) * 0.5:
-            lines[-1].append((x, text))
-        else:
-            lines.append([(x, text)])
-            line_y, line_h = cy, h
-    return "\n".join(" ".join(t for _, t in sorted(line)) for line in lines).strip()
+def _ocr_status() -> str:
+    """OCR을 못 쓸 때 보여줄 이유와 설치 방법."""
+    if not (OCR_IMPORTED and PIL_AVAILABLE):
+        return "OCR을 쓸 수 없습니다: pypdfium2·pillow가 설치되지 않았습니다 (pip install -r requirements.txt)."
+    return ocr_backends.status()
 
 
 def _ocr_page(file_path: Path, index: int) -> str:
-    """페이지를 이미지로 렌더링한 뒤 OCR한다."""
+    """페이지를 이미지로 렌더링한 뒤 OS에 맞는 엔진으로 OCR한다."""
     with _pdfium_lock:
         doc = pdfium.PdfDocument(str(file_path))
         try:
             image = doc[index].render(scale=OCR_SCALE).to_pil()
         finally:
             doc.close()
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    return _vision_ocr(buf.getvalue())
+    return ocr_backends.recognize(image)
 
 
 def _outline_lines(reader: PdfReader, items, depth: int = 0) -> list[str]:
@@ -507,11 +478,11 @@ def _read_pages(
     for i in range(first - 1, last):
         text = "" if force_ocr else _page_text(reader, i)
         label = ""
-        if not text and (force_ocr or auto_ocr) and OCR_AVAILABLE:
+        if not text and (force_ocr or auto_ocr) and _ocr_ready():
             if ocr_pages < MAX_OCR_PAGES_PER_CALL:
                 try:
                     text = _ocr_page(file_path, i)
-                    label = " (OCR)"
+                    label = f" (OCR · {ocr_backends.backend_name()})"
                 except Exception as exc:
                     text = f"(OCR 실패: {exc})"
                 ocr_pages += 1
@@ -532,10 +503,12 @@ def _read_pages(
     out.insert(0, f"# {file_path.name}\n페이지 {first}-{shown_last} / 전체 {total}쪽\n")
 
     if empty_pages == shown_last - first + 1:
-        if OCR_AVAILABLE and (force_ocr or auto_ocr) and not ocr_skipped:
+        if not (force_ocr or auto_ocr):
+            out.append("※ 추출된 텍스트가 없습니다. ocr=True 로 읽으면 이미지 속 글자를 OCR합니다.")
+        elif not _ocr_ready():
+            out.append("※ 추출된 텍스트가 없고 이미지 속 글자도 읽지 못했습니다. " + _ocr_status())
+        elif not ocr_skipped:
             out.append("※ OCR로도 글자를 찾지 못했습니다. 그림만 있는 페이지일 수 있습니다.")
-        elif not OCR_AVAILABLE:
-            out.append("※ 추출된 텍스트가 없습니다. OCR 모듈이 설치되지 않아 이미지 속 글자는 읽지 못했습니다.")
     if ocr_skipped:
         out.append(
             f"※ OCR은 한 번에 {MAX_OCR_PAGES_PER_CALL}쪽까지만 합니다. "
@@ -558,7 +531,7 @@ def read_pdf(
     """PDF의 페이지 내용을 텍스트로 추출한다. 요약·분석의 입력으로 쓴다.
 
     텍스트 레이어가 없는 페이지(스캔 이미지 등)는 자동으로 OCR한다 (한국어·영어).
-    OCR한 페이지는 제목에 (OCR) 표시가 붙는다.
+    OCR 엔진은 OS에 맞게 자동 선택되며, OCR한 페이지는 제목에 (OCR · 엔진) 표시가 붙는다.
 
     Args:
         path: PDF 파일 경로.
@@ -590,8 +563,8 @@ def ocr_pdf(path: str, start: int = 1, end: int = 0, max_chars: int = DEFAULT_MA
     Returns:
         페이지별 OCR 텍스트.
     """
-    if not OCR_AVAILABLE:
-        return "OCR 모듈(pyobjc-framework-Vision, pypdfium2, pillow)이 설치되지 않았습니다."
+    if not _ocr_ready():
+        return _ocr_status()
     return _read_pages(path, start, end, force_ocr=True, auto_ocr=False, max_chars=max_chars)
 
 
