@@ -1,0 +1,337 @@
+"""Leaf-cell classification.
+
+Priority: user cell map (JSON) > Liberty > Verilog module port declarations > name heuristics.
+Kinds: flop, latch, icg, macro, buf, inv, mux, comb, const, blackbox.
+"""
+import fnmatch
+import json
+import re
+
+from .liberty import lib_clock_pins
+
+
+def _rx(s):
+    return re.compile(s, re.I)
+
+
+R_ICG = _rx(r'CKLN|CKLH|ICG|CLKGATE|CKGT|GCK|TLATNCA|TLATNTSCA|CGLP|CGLN|CGPP|CGNP|PREICG|LATCHGATE|'
+            r'DLCLKP|SDLCLKP|CLKGT|CKGATE|INTEGRATED_?CLOCK|CLK_?GATE')
+R_ADD = _rx(r'^(ADDF|ADDH|FADD|HADD|FA\d|HA\d|FA_|HA_|FAX|HAX|FA$|HA$|CMPR|ADD\d|FULLADD|HALFADD)')
+R_LATCH = _rx(r'LATCH|^LH|^LN[QD]|^TLAT|^DL[HNXLQ]|^LD[\dNPQ]|^LAT|^DLRT|^DLRB|^DLXB|^DLXT')
+R_FLOP = _rx(r'DFF|^S?E?DF|^FD\w|^SDF|FLOP|^MDF|^RDF|^LSDF|^SEDF|^QDF|^HDF|^FF')
+R_CLKINV = _rx(r'^(CKN|CKINV|CLKINV|CKIN|CLKIN|CKND|INVCK|CLKNINV)')
+R_CLKBUF = _rx(r'^(CKB|CLKBUF|CKBUF|CKBD|CLKB|BUFCK|CKBF|CKDLY|CLKDLY)')
+R_INV = _rx(r'^(INV|IV|NOT|IN\d|INX|CLKINV|CKN)')
+R_BUF = _rx(r'^(BUF|NBUF|BU\d|DLY|DEL|BF|CLKBUF|CKB|SBUF|IBUF|OBUF)')
+R_MUX = _rx(r'MUX|^MX|^CKMUX')
+R_MUXI = _rx(r'^MXI|MUXI|MUXN|MXN')
+R_INVERTING = _rx(r'^(ND|NR|NAND|NOR|AOI|OAI|XNOR|XNR|XN\d|MXI|IAO|IOA)')
+R_TIE = _rx(r'^(TIE|CONB|LOGIC0|LOGIC1)')
+R_MACRO = _rx(r'RAM|ROM|SRAM|^RF\d|REGFILE|MEM|PLL|FIFO|DPRAM|SPRAM|TPRAM|_HM_|DLL|OSC')
+
+P_OUT = _rx(r'^(Z|ZN|ZB|Y|YN|YB|Q|QN|QB|Q_N|NQ|QBAR|X|O|ON|OUT|OUTB|GCLK|ENCLK|ECK|GCK|CKO|CLKOUT|'
+            r'Q\d+|Z\d+|Y\d+|O\d+|DOUT\w*|DO\d*|RDATA\w*|QA|SO|CKOUT|CLK_OUT|CLKO|LOCK)$')
+P_OUT_ADD = _rx(r'^(S|SUM|S\d|CO|COUT|CON|SN|CS)$')
+P_FLOP_CLK = _rx(r'^(CK|CKN|CKB|CP|CPN|CPB|CLK|CLKN|CLK_N|C|CLOCK|CLKB?)$')
+P_LATCH_CLK = _rx(r'^(G|GN|GB|E|EN|EB|ENB|GATE|GATE_N|GATEN|CK|CKN|CLK|CLKN|C|CP|CPN|LE)$')
+P_ICG_CLK = _rx(r'^(CK|CP|CLK|C|CKB|CLKIN|CLK_IN|CLKI)$')
+P_ASYNC = _rx(r'^(R|RN|RB|RESET|RESET_B|RESETN|RST|RSTN|RSTB|CD|CDN|CLR|CLRN|CLRB|CLEAR|S|SN|SB|SD|SDN|'
+              r'SET|SETN|SETB|SET_B|PRE|PREN|PREB|PRESET|PRESETN|RD|RDN)$')
+P_MACRO_CLK = _rx(r'(^|_)(CLK|CK|CLOCK|CP)(\w{0,3})$|^CLK|^CK[A-Z]?$')
+P_SELECT = _rx(r'^(S|S\d|SEL\w*|SN|S0N|I?S\d?)$')
+
+
+class CellInfo:
+    __slots__ = ('name', 'kind', 'pin_dir', 'clock_pins', 'async_pins', 'neg_edge', 'inverting',
+                 'delay', 'arcs', 'source', 'select_pins')
+
+    def __init__(self, name, kind='comb', pin_dir=None, clock_pins=(), async_pins=(), neg_edge=False,
+                 inverting=False, delay=1.0, arcs=None, source='heuristic', select_pins=()):
+        self.name = name
+        self.kind = kind
+        self.pin_dir = dict(pin_dir or {})
+        self.clock_pins = set(clock_pins)
+        self.async_pins = set(async_pins)
+        self.neg_edge = neg_edge
+        self.inverting = inverting
+        self.delay = delay
+        self.arcs = arcs            # out_pin -> set(in_pins) or None (all-to-all)
+        self.source = source
+        self.select_pins = set(select_pins)
+
+    def is_seq(self):
+        return self.kind in ('flop', 'latch', 'macro')
+
+    def outputs(self):
+        return [p for p, d in self.pin_dir.items() if d in ('output', 'inout')]
+
+
+def base_name(ctype):
+    b = ctype.split('__')[-1]
+    return b
+
+
+def heuristic_kind(ctype):
+    b = base_name(ctype)
+    if R_TIE.search(b):
+        return 'const'
+    if R_ICG.search(b):
+        return 'icg'
+    if R_ADD.search(b):
+        return 'comb'
+    if R_LATCH.search(b):
+        return 'latch'
+    if R_FLOP.search(b):
+        return 'flop'
+    if R_CLKINV.search(b):
+        return 'inv'
+    if R_CLKBUF.search(b):
+        return 'buf'
+    if R_MUX.search(b):
+        return 'mux'
+    if R_INV.search(b):
+        return 'inv'
+    if R_BUF.search(b):
+        return 'buf'
+    if R_MACRO.search(b):
+        return 'macro'
+    return 'comb'
+
+
+def heuristic_dir(ctype, pin, kind):
+    if P_OUT.match(pin):
+        return 'output'
+    if kind == 'comb' and R_ADD.search(base_name(ctype)) and P_OUT_ADD.match(pin):
+        return 'output'
+    return 'input'
+
+
+def _neg_from_name(ctype, clk_pins):
+    for p in clk_pins:
+        if p.upper() in ('CKN', 'CPN', 'CLKN', 'CLK_N', 'CKB', 'CPB'):
+            return True
+    return bool(re.search(r'DFFN|^DFN|NEG|^SDFN', base_name(ctype), re.I))
+
+
+class CellLibrary:
+    def __init__(self, liberty_cells=None, cellmap_path=None, warn=None):
+        self.lib = liberty_cells or {}
+        self.warn = warn or (lambda m: None)
+        self.user = {}
+        self.user_globs = []
+        self.delays = {}
+        self.delay_globs = []
+        self.default_delay = 1.0
+        if cellmap_path:
+            with open(cellmap_path) as f:
+                cm = json.load(f)
+            for k, v in cm.get('cells', {}).items():
+                if any(c in k for c in '*?['):
+                    self.user_globs.append((k, v))
+                else:
+                    self.user[k] = v
+            for k, v in cm.get('delays', {}).items():
+                if k == 'default':
+                    self.default_delay = float(v)
+                elif any(c in k for c in '*?['):
+                    self.delay_globs.append((k, float(v)))
+                else:
+                    self.delays[k] = float(v)
+        self.cache = {}
+        self.use_lib_delay = False
+
+    def _user(self, ctype):
+        if ctype in self.user:
+            return self.user[ctype]
+        for g, v in self.user_globs:
+            if fnmatch.fnmatchcase(ctype, g):
+                return v
+        return None
+
+    def delay_of(self, ctype, info_delay):
+        if ctype in self.delays:
+            return self.delays[ctype]
+        for g, v in self.delay_globs:
+            if fnmatch.fnmatchcase(ctype, g):
+                return v
+        if self.use_lib_delay and info_delay is not None:
+            return info_delay
+        return self.default_delay
+
+    def classify(self, ctype, used_pins, moddef=None):
+        key = (ctype, tuple(sorted(used_pins)))
+        c = self.cache.get(key)
+        if c is not None:
+            return c
+        c = self._classify(ctype, used_pins, moddef)
+        self.cache[key] = c
+        return c
+
+    def _classify(self, ctype, used_pins, moddef):
+        lc = self.lib.get(ctype)
+        info = None
+        if lc is not None:
+            info = self._from_liberty(lc)
+        elif moddef is not None:
+            kind = heuristic_kind(ctype)
+            if kind in ('comb',) and not moddef.has_logic and moddef.n_insts == 0 and not moddef.celldefine:
+                # empty module (macro / black box)
+                kind = 'macro' if any(P_MACRO_CLK.search(p) for p in moddef.port_dir) else 'blackbox'
+            pin_dir = {p: moddef.port_dir.get(p, 'input') for p in moddef.port_order}
+            info = CellInfo(ctype, kind, pin_dir, source='verilog')
+            self._fill_roles(info, ctype)
+        else:
+            kind = heuristic_kind(ctype)
+            pin_dir = {p: heuristic_dir(ctype, p, kind) for p in used_pins}
+            info = CellInfo(ctype, kind, pin_dir, source='heuristic')
+            self._fill_roles(info, ctype)
+            if not info.outputs():
+                self.warn('cell %s: no output pin recognised among %s (use --cellmap)' % (ctype, sorted(used_pins)))
+        u = self._user(ctype)
+        if u:
+            info.source = 'cellmap'
+            if 'kind' in u:
+                info.kind = u['kind']
+            for p in u.get('outputs', []):
+                info.pin_dir[p] = 'output'
+            for p in u.get('inputs', []):
+                info.pin_dir[p] = 'input'
+            if 'clock_pins' in u:
+                info.clock_pins = set(u['clock_pins'])
+            if 'async_pins' in u:
+                info.async_pins = set(u['async_pins'])
+            if 'select_pins' in u:
+                info.select_pins = set(u['select_pins'])
+            if 'neg_edge' in u:
+                info.neg_edge = bool(u['neg_edge'])
+            if 'inverting' in u:
+                info.inverting = bool(u['inverting'])
+            if 'kind' in u and 'clock_pins' not in u:
+                self._fill_roles(info, ctype, keep_dirs=True)
+        for p in used_pins:
+            info.pin_dir.setdefault(p, heuristic_dir(ctype, p, info.kind))
+        info.delay = self.delay_of(ctype, info.delay if info.source == 'liberty' else None)
+        return info
+
+    def _fill_roles(self, info, ctype, keep_dirs=False):
+        pins = list(info.pin_dir)
+        k = info.kind
+        if k == 'flop':
+            info.clock_pins = {p for p in pins if P_FLOP_CLK.match(p) and info.pin_dir[p] == 'input'}
+            info.async_pins = {p for p in pins if P_ASYNC.match(p) and info.pin_dir[p] == 'input'}
+            info.neg_edge = _neg_from_name(ctype, info.clock_pins)
+        elif k == 'latch':
+            info.clock_pins = {p for p in pins if P_LATCH_CLK.match(p) and info.pin_dir[p] == 'input'}
+            info.async_pins = {p for p in pins if P_ASYNC.match(p) and info.pin_dir[p] == 'input'}
+            info.neg_edge = any(re.search(r'(N|B)$', p) for p in info.clock_pins) or \
+                bool(re.search(r'^LN|^DLN|TLATN', base_name(ctype), re.I))
+        elif k == 'icg':
+            info.clock_pins = {p for p in pins if P_ICG_CLK.match(p) and info.pin_dir[p] == 'input'}
+            if not info.clock_pins:
+                info.clock_pins = {p for p in pins if re.search('CK|CLK|CP', p, re.I) and info.pin_dir[p] == 'input'}
+            if not keep_dirs:
+                for p in pins:
+                    if re.match(r'^(GCLK|ENCLK|ECK|GCK|Q|Z|Y|CKO|CLKOUT|GCLKOUT|CLK_OUT|OUT|ZN|QN)$', p, re.I):
+                        info.pin_dir[p] = 'output'
+            info.neg_edge = bool(re.search(r'CKLH|LATCH_NEGEDGE|CGLN|CGN', base_name(ctype), re.I))
+        elif k == 'macro':
+            info.clock_pins = {p for p in pins if P_MACRO_CLK.search(p) and info.pin_dir[p] == 'input'}
+        elif k == 'inv':
+            info.inverting = True
+        elif k == 'mux':
+            info.select_pins = {p for p in pins if P_SELECT.match(p) and info.pin_dir[p] == 'input'}
+            info.inverting = bool(R_MUXI.search(base_name(ctype)))
+        elif k == 'comb':
+            info.inverting = bool(R_INVERTING.search(base_name(ctype)))
+
+    def _from_liberty(self, lc):
+        pin_dir = {p: (d.get('dir') or 'input') for p, d in lc.pins.items()}
+        if lc.icg:
+            kind = 'icg'
+        elif lc.ff is not None:
+            kind = 'flop'
+        elif lc.latch is not None:
+            kind = 'latch'
+        elif lc.statetable or lc.is_macro:
+            kind = 'macro'
+        else:
+            outs = [p for p, d in lc.pins.items() if d.get('dir') == 'output']
+            funcs = [lc.pins[p].get('function', '') for p in outs]
+            ins = [p for p, d in lc.pins.items() if d.get('dir') == 'input']
+            if not outs:
+                kind = 'const' if not ins else 'blackbox'
+            elif len(funcs) == 1 and funcs[0] and re.fullmatch(r'\s*\(?\s*[A-Za-z_]\w*\s*\)?\s*', funcs[0]):
+                kind = 'buf'
+            elif len(funcs) == 1 and funcs[0] and re.fullmatch(
+                    r"\s*\(?\s*(!\s*[A-Za-z_]\w*|[A-Za-z_]\w*\s*')\s*\)?\s*", funcs[0]):
+                kind = 'inv'
+            elif any(f.strip() in ('0', '1', '"0"', '"1"') for f in funcs) and not ins:
+                kind = 'const'
+            elif any(d.get('edge_rel') for d in lc.pins.values()):
+                kind = 'macro'
+            else:
+                kind = heuristic_kind(lc.name)
+                if kind not in ('mux',):
+                    kind = 'comb'
+        info = CellInfo(lc.name, kind, pin_dir, source='liberty', delay=lc.delay)
+        if kind in ('flop', 'latch'):
+            clk, neg, asy = lib_clock_pins(lc)
+            info.clock_pins, info.neg_edge, info.async_pins = clk, neg, asy
+        elif kind == 'icg':
+            info.clock_pins = {p for p, d in lc.pins.items() if d.get('cg') == 'clock'} or \
+                {p for p, d in lc.pins.items() if d.get('clock')}
+            info.neg_edge = 'negedge' in (lc.icg or '')
+        elif kind == 'macro':
+            info.clock_pins = {p for p, d in lc.pins.items() if d.get('clock')} or \
+                {r for d in lc.pins.values() for r in d.get('edge_rel', ())}
+        elif kind == 'inv':
+            info.inverting = True
+        elif kind == 'mux':
+            info.select_pins = {p for p in pin_dir if P_SELECT.match(p) and pin_dir[p] == 'input'}
+            outs = [p for p in pin_dir if pin_dir[p] == 'output']
+            info.inverting = bool(outs and lc.pins[outs[0]].get('function', '').strip().startswith('!'))
+        elif kind == 'comb':
+            outs = [p for p in pin_dir if pin_dir[p] == 'output']
+            info.inverting = bool(outs and re.match(r'\s*\(?\s*!', lc.pins[outs[0]].get('function', '')))
+        arcs = {}
+        for p, d in lc.pins.items():
+            if d.get('dir') == 'output' and d.get('related'):
+                arcs[p] = set(d['related'])
+        info.arcs = arcs or None
+        return info
+
+
+# synthetic RTL cells -------------------------------------------------------------------------
+
+INFO_ASSIGN = CellInfo('RTL_ASSIGN', 'comb', {'I': 'input', 'O': 'output'}, source='rtl')
+INFO_COMB = CellInfo('RTL_COMB', 'comb', {'I': 'input', 'O': 'output'}, source='rtl')
+INFO_FF = CellInfo('RTL_FF', 'flop', {'D': 'input', 'CK': 'input', 'R': 'input', 'Q': 'output'},
+                   clock_pins={'CK'}, async_pins={'R'}, source='rtl')
+INFO_FFN = CellInfo('RTL_FF_NEG', 'flop', {'D': 'input', 'CK': 'input', 'R': 'input', 'Q': 'output'},
+                    clock_pins={'CK'}, async_pins={'R'}, neg_edge=True, source='rtl')
+INFO_LATCH = CellInfo('RTL_LATCH', 'latch', {'D': 'input', 'G': 'input', 'R': 'input', 'Q': 'output'},
+                      clock_pins={'G'}, async_pins={'R'}, source='rtl')
+INFO_MEM = CellInfo('RTL_MEM', 'flop', {'D': 'input', 'CK': 'input', 'R': 'input', 'Q': 'output'},
+                    clock_pins={'CK'}, source='rtl')
+
+
+def prim_info(prim, nconn):
+    if prim in ('buf', 'not'):
+        pd = {'Y%d' % k: 'output' for k in range(nconn - 1)}
+        pd['A'] = 'input'
+        return CellInfo(prim, 'buf' if prim == 'buf' else 'inv', pd, inverting=(prim == 'not'), source='primitive')
+    if prim in ('bufif0', 'bufif1', 'notif0', 'notif1'):
+        return CellInfo(prim, 'buf' if prim.startswith('buf') else 'inv', {'Y': 'output', 'A': 'input', 'EN': 'input'},
+                        inverting=prim.startswith('not'), source='primitive', arcs={'Y': {'A', 'EN'}})
+    pd = {'Y': 'output'}
+    for k in range(nconn - 1):
+        pd['A%d' % (k + 1)] = 'input'
+    return CellInfo(prim, 'comb', pd, inverting=prim in ('nand', 'nor', 'xnor'), source='primitive')
+
+
+def prim_pins(prim, nconn):
+    if prim in ('buf', 'not'):
+        return ['Y%d' % k for k in range(nconn - 1)] + ['A']
+    if prim in ('bufif0', 'bufif1', 'notif0', 'notif1'):
+        return ['Y', 'A', 'EN']
+    return ['Y'] + ['A%d' % (k + 1) for k in range(nconn - 1)]

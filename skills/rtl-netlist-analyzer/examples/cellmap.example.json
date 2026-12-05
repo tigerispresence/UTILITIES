@@ -1,0 +1,15 @@
+{
+  "_comment": "Optional overrides when no Liberty is available or a cell is misclassified. Globs allowed in keys.",
+  "cells": {
+    "MYSYNC2_*":  {"kind": "flop", "inputs": ["D", "CP"], "outputs": ["Q"], "clock_pins": ["CP"]},
+    "MYCKGATE*":  {"kind": "icg",  "inputs": ["CP", "EN", "TE"], "outputs": ["ECK"], "clock_pins": ["CP"]},
+    "MYCKMUX2*":  {"kind": "mux",  "inputs": ["I0", "I1", "S"], "outputs": ["Z"], "select_pins": ["S"]},
+    "SRAM_1024X32": {"kind": "macro", "inputs": ["CLK", "CEN", "WEN", "A", "D"], "outputs": ["Q"], "clock_pins": ["CLK"]}
+  },
+  "delays": {
+    "default": 1.0,
+    "CKBUF*": 0.04,
+    "CKINV*": 0.03,
+    "ICG*": 0.08
+  }
+}

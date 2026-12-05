@@ -21,3 +21,9 @@ OCR(한국어·영어)은 OS에 맞는 엔진을 자동으로 고른다: macOS V
 | 폴더 | 내용 |
 |---|---|
 | [visio-viewer](visio-viewer/) | `.vsdx` 다이어그램을 브라우저에서 보는 단일 HTML 파일 (설치·업로드 없음) |
+
+## Claude Code 스킬
+
+| 폴더 | 내용 |
+|---|---|
+| [rtl-netlist-analyzer](skills/rtl-netlist-analyzer/) | Verilog RTL·게이트 넷리스트(+Liberty, SDC)의 구조적 타이밍 분석: 클록 트리와 skew, 데이터패스 깊이, SDC 제약이 걸리는 경로, CDC·동기화기 검사. 순수 Python, EDA 툴 불필요. 설치는 `INSTALL.md` 참고 |

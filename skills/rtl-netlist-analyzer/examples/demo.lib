@@ -1,0 +1,79 @@
+library (demo) {
+  time_unit : "1ns";
+  cell (DFFQX1) {
+    area : 5;
+    ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; }
+    pin (D) { direction : input; }
+    pin (CK) { direction : input; clock : true; }
+    pin (Q) { direction : output; function : "IQ";
+      timing () { related_pin : "CK"; timing_type : rising_edge;
+        cell_rise (t) { values ("0.10, 0.12", "0.14, 0.16"); } } }
+  }
+  cell (DFFRQX1) {
+    ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; clear : "!RN"; }
+    pin (D) { direction : input; }
+    pin (CK) { direction : input; clock : true; }
+    pin (RN) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (DFFNQX1) {
+    ff (IQ, IQN) { next_state : "D"; clocked_on : "!CKN"; }
+    pin (D) { direction : input; }
+    pin (CKN) { direction : input; clock : true; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (CKBUFX2) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A";
+      timing () { related_pin : "A"; cell_rise (t) { values ("0.05, 0.06", "0.07, 0.08"); }
+                                      cell_fall (t) { values ("0.05, 0.06", "0.07, 0.08"); } } }
+  }
+  cell (CKINVX1) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "!A";
+      timing () { related_pin : "A"; cell_rise (t) { values ("0.03, 0.04", "0.05, 0.06"); } } }
+  }
+  cell (ICGX1) {
+    clock_gating_integrated_cell : "latch_posedge_precontrol";
+    statetable ("CK E SE", "IQ") { table : "L L L : - : L"; }
+    pin (CK) { direction : input; clock : true; clock_gate_clock_pin : true; }
+    pin (E)  { direction : input; clock_gate_enable_pin : true; }
+    pin (SE) { direction : input; clock_gate_test_pin : true; }
+    pin (GCLK) { direction : output; clock_gate_out_pin : true; function : "CK * IQ";
+      timing () { related_pin : "CK"; cell_rise (t) { values ("0.08, 0.09", "0.10, 0.11"); } } }
+  }
+  cell (MUX2X1) {
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (S) { direction : input; }
+    pin (Y) { direction : output; function : "(A * !S) + (B * S)";
+      timing () { related_pin : "A B S"; cell_rise (t) { values ("0.07, 0.08", "0.09, 0.1"); } } }
+  }
+  cell (AND2X1) {
+    pin (A) { direction : input; } pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "A * B";
+      timing () { related_pin : "A"; cell_rise (t) { values ("0.04"); } }
+      timing () { related_pin : "B"; cell_rise (t) { values ("0.04"); } } }
+  }
+  cell (XOR2X1) {
+    pin (A) { direction : input; } pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "A ^ B";
+      timing () { related_pin : "A B"; cell_rise (t) { values ("0.06"); } } }
+  }
+  cell (FAX1) {
+    pin (A) { direction : input; } pin (B) { direction : input; } pin (CI) { direction : input; }
+    pin (S) { direction : output; function : "A ^ B ^ CI";
+      timing () { related_pin : "A B CI"; cell_rise (t) { values ("0.12"); } } }
+    pin (CO) { direction : output; function : "(A * B) + (CI * (A + B))";
+      timing () { related_pin : "A B CI"; cell_rise (t) { values ("0.10"); } } }
+  }
+  cell (INVX1) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "!A"; timing () { related_pin : "A"; cell_rise (t) { values ("0.02"); } } }
+  }
+  cell (BUFX1) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A"; timing () { related_pin : "A"; cell_rise (t) { values ("0.03"); } } }
+  }
+  cell (TIELO) { pin (Y) { direction : output; function : "0"; } }
+}
