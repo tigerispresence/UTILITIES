@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Visio Viewer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: quiet, exact tool; the drawing is the hero
+   IDEA: a light table under a precision loupe; aluminium bench, white sheet
+   PICTURE: the opened diagram itself, full bleed in the stage
+   COLOUR and TYPE: aluminium, black ink, one orange pointer for selection; Geist
+   LAYOUT: thin toolbar, stage left, inspector right; stacks under 900px */
+:root{color-scheme:light dark;--bg:#e9eaec;--bar:#f6f6f7;--stage:#dcdee1;--ink:#111214;--mut:#5b5f66;--rule:#c9ccd1;--acc:#ff4f00;--dot:#c3c6cb;--field:#fff}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#141517;--bar:#1c1d20;--stage:#0f1012;--ink:#ecedef;--mut:#9a9ea6;--rule:#2c2e33;--dot:#25272b;--field:#24262a}}
+:root[data-theme=dark]{--bg:#141517;--bar:#1c1d20;--stage:#0f1012;--ink:#ecedef;--mut:#9a9ea6;--rule:#2c2e33;--dot:#25272b;--field:#24262a}
+@supports(color:light-dark(#000,#fff)){:root,:root[data-theme=dark],:root:not([data-theme=light]){--bg:light-dark(#e9eaec,#141517);--bar:light-dark(#f6f6f7,#1c1d20);--stage:light-dark(#dcdee1,#0f1012);--ink:light-dark(#111214,#ecedef);--mut:light-dark(#5b5f66,#9a9ea6);--rule:light-dark(#c9ccd1,#2c2e33);--dot:light-dark(#c3c6cb,#25272b);--field:light-dark(#fff,#24262a)}}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Geist,system-ui,-apple-system,'Segoe UI','Apple SD Gothic Neo','Malgun Gothic','Noto Sans CJK KR','Noto Sans KR',sans-serif;overflow:hidden;display:flex;flex-direction:column}
+button,input{font:inherit;color:inherit}
+.bar{display:flex;align-items:center;gap:10px;padding:8px max(2vw,12px);background:var(--bar);border-bottom:1px solid var(--rule);flex-wrap:wrap}
+h1{font-size:17px;font-weight:600;margin:0 8px 0 0;white-space:nowrap}
+.file{color:var(--mut);font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:28ch}
+.btn{min-height:40px;min-width:40px;padding:0 14px;border:1px solid var(--rule);background:var(--field);border-radius:8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;font-weight:500}
+.btn:hover{border-color:var(--mut)}
+.btn:focus-visible,input:focus-visible,.tab:focus-visible,.li:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.btn.pri{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.zoom{display:flex;align-items:center;gap:4px;margin-left:auto}
+.pct{width:56px;text-align:center;font-variant-numeric:tabular-nums;font-size:14px;color:var(--mut)}
+.tabs{display:flex;gap:2px;overflow-x:auto;padding:0 max(2vw,12px);background:var(--bar);border-bottom:1px solid var(--rule);scrollbar-width:thin}
+.tab{flex:none;border:0;background:none;padding:9px 14px;min-height:40px;cursor:pointer;color:var(--mut);border-bottom:2px solid transparent;white-space:nowrap}
+.tab[aria-selected=true]{color:var(--ink);border-bottom-color:var(--acc);font-weight:500}
+.tab i{font-style:normal;font-size:12px;opacity:.7}
+main{flex:1;display:grid;grid-template-columns:minmax(0,1fr) 320px;min-height:0}
+.stage{position:relative;overflow:hidden;background:var(--stage);background-image:radial-gradient(var(--dot) 1px,transparent 1px);background-size:18px 18px;touch-action:none;cursor:grab}
+.stage.drag{cursor:grabbing}
+#sv{position:absolute;inset:0;width:100%;height:100%;display:block}
+.paper{fill:#fff;filter:drop-shadow(0 .02px .06px rgba(0,0,0,.25))}
+#sv [data-k]{cursor:pointer}
+.selbox{position:absolute;border:2px solid var(--acc);border-radius:3px;pointer-events:none;display:none;box-shadow:0 0 0 4px rgba(255,79,0,.18);box-shadow:0 0 0 4px color-mix(in srgb,var(--acc) 18%,transparent)}
+.note{position:absolute;left:12px;bottom:12px;right:12px;display:flex;justify-content:flex-start;pointer-events:none}
+.note span{background:var(--bar);border:1px solid var(--rule);border-radius:8px;padding:6px 10px;font-size:13px;color:var(--mut);pointer-events:auto}
+.note span.err{color:#c62828;border-color:#c62828}
+.drop{position:absolute;inset:10px;border:2px dashed var(--acc);border-radius:12px;display:none;place-items:center;background:rgba(128,128,128,.25);background:color-mix(in srgb,var(--bg) 80%,transparent);font-size:20px;font-weight:600;z-index:5}
+body.over .drop{display:grid}
+aside{border-left:1px solid var(--rule);background:var(--bar);display:flex;flex-direction:column;min-height:0}
+.sec{padding:14px 16px;border-bottom:1px solid var(--rule)}
+h2{font-size:13px;font-weight:600;margin:0 0 8px;color:var(--mut)}
+.ins h3{font-size:17px;margin:0 0 2px;font-weight:600;overflow-wrap:anywhere}
+.ins .sub{color:var(--mut);font-size:13px;margin:0 0 10px}
+.ins pre{white-space:pre-wrap;margin:0 0 10px;font:inherit;font-size:14px;background:var(--bg);border-radius:6px;padding:8px 10px;max-height:9em;overflow:auto}
+dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:0;font-size:14px}
+dt{color:var(--mut)}dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.empty{color:var(--mut);font-size:14px;margin:0}
+input[type=search]{width:100%;min-height:40px;padding:0 12px;border:1px solid var(--rule);border-radius:8px;background:var(--field);font-size:16px}
+.list{flex:1;overflow:auto;padding:6px 8px 12px}
+.li{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 10px;border-radius:6px;cursor:pointer;min-height:40px}
+.li:hover{background:var(--bg)}.li.on{background:rgba(255,79,0,.14);background:color-mix(in srgb,var(--acc) 14%,transparent)}
+.li b{display:block;font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.li small{color:var(--mut);font-size:12px}
+.count{font-weight:400}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) 38vh}aside{border-left:0;border-top:1px solid var(--rule)}.sec.ins{max-height:45%;overflow:auto}}
+@media(max-width:600px){.file{display:none}h1{font-size:15px}.zoom{margin-left:0}}
+</style>
+</head>
+<body>
+<div class="bar">
+  <h1>Visio viewer</h1>
+  <label class="btn pri" for="fi">Open .vsdx</label>
+  <input id="fi" type="file" accept=".vsdx,.vsdm,.vstx,.vssx" hidden>
+  <span class="file" id="fname">Sample diagram</span>
+  <div class="zoom">
+    <button class="btn" id="zo" aria-label="Zoom out">−</button>
+    <span class="pct" id="pct">100%</span>
+    <button class="btn" id="zi" aria-label="Zoom in">+</button>
+    <button class="btn" id="fit">Fit</button>
+  </div>
+</div>
+<div class="tabs" id="tabs" role="tablist"></div>
+<main>
+  <div class="stage" id="stage">
+    <svg id="sv" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none"></svg>
+    <div class="selbox" id="selbox"></div>
+    <div class="note"><span id="note">Sample diagram. Open or drop a .vsdx file to view your own; it stays in your browser.</span></div>
+    <div class="drop">Drop a .vsdx file to open it</div>
+  </div>
+  <aside>
+    <div class="sec ins" id="ins"><h2>Shape</h2><p class="empty">Click a shape to see its text, size and shape data.</p></div>
+    <div class="sec"><h2>Shapes <span class="count" id="cnt"></span></h2><input type="search" id="q" placeholder="Search text, names, data" aria-label="Search shapes"></div>
+    <div class="list" id="list"></div>
+  </aside>
+</main>
+<script>
+{
+const $=s=>document.querySelector(s);
+const kids=(el,t)=>el?[...el.children].filter(c=>c.localName===t):[];
+const kid=(el,t)=>kids(el,t)[0];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num=(v,d)=>{const x=parseFloat(v);return Number.isFinite(x)?x:d};
+const f5=v=>+(+v).toFixed(5);
+const PAL=['#000000','#ffffff','#ff0000','#00ff00','#0000ff','#ffff00','#ff00ff','#00ffff','#800000','#008000','#000080','#808000','#800080','#008080','#c0c0c0','#e6e6e6','#cdcdcd','#b3b3b3','#9a9a9a','#808080','#666666','#4d4d4d','#333333','#1a1a1a'];
+const col=v=>{if(v==null||v==='')return null;if(/^#[0-9a-f]{6}$/i.test(v))return v;const i=parseInt(v,10);return String(i)===String(v).trim()&&PAL[i]?PAL[i]:null};
+const X=s=>new DOMParser().parseFromString(s,'application/xml').documentElement;
+
+/* ---------- zip ---------- */
+async function unzip(buf){
+  if(typeof DecompressionStream==='undefined')throw new Error('This browser is too old to open .vsdx files. Use a current Chrome, Edge, Firefox or Safari (16.4 or later).');
+  const dv=new DataView(buf),u8=new Uint8Array(buf),td=new TextDecoder(),out={};
+  let e=-1;for(let i=buf.byteLength-22;i>=Math.max(0,buf.byteLength-65557);i--){if(dv.getUint32(i,true)===0x06054b50){e=i;break}}
+  if(e<0)throw new Error('This is not a .vsdx file. Older binary .vsd and XML .vdx files cannot be read: save them as .vsdx in Visio first.');
+  const n=dv.getUint16(e+10,true);let p=dv.getUint32(e+16,true);
+  for(let k=0;k<n;k++){
+    if(dv.getUint32(p,true)!==0x02014b50)break;
+    const m=dv.getUint16(p+10,true),cs=dv.getUint32(p+20,true),nl=dv.getUint16(p+28,true),xl=dv.getUint16(p+30,true),cl=dv.getUint16(p+32,true),lo=dv.getUint32(p+42,true);
+    const name=td.decode(u8.subarray(p+46,p+46+nl));p+=46+nl+xl+cl;
+    if(!/\.(xml|rels)$/i.test(name))continue;
+    const ds=lo+30+dv.getUint16(lo+26,true)+dv.getUint16(lo+28,true),data=u8.subarray(ds,ds+cs);
+    out[name.replace(/\\/g,'/').replace(/^\//,'').toLowerCase()]=m===0?td.decode(data):m===8?await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text():null;
+  }
+  return out;
+}
+function resolve(dir,t){if(t.startsWith('/'))return t.slice(1).toLowerCase();const st=[];for(const s of (dir+t).split('/')){if(s==='..')st.pop();else if(s&&s!=='.')st.push(s)}return st.join('/').toLowerCase()}
+function rels(F,path){const i=path.lastIndexOf('/'),dir=path.slice(0,i+1),r=F[dir+'_rels/'+path.slice(i+1)+'.rels'],map={};
+  if(r)for(const x of X(r).getElementsByTagName('Relationship'))map[x.getAttribute('Id')]=resolve(dir,x.getAttribute('Target'));return map}
+const rid=el=>{const r=kid(el,'Rel');if(!r)return null;return r.getAttribute('r:id')||[...r.attributes].find(a=>a.localName==='id')?.value};
+
+/* ---------- shape model ---------- */
+const NC=new WeakMap();
+function node(el){let n=NC.get(el);if(n)return n;
+  const cells={},sects={};
+  for(const c of kids(el,'Cell'))cells[c.getAttribute('N')]=c.getAttribute('V');
+  for(const s of kids(el,'Section')){const sec={cells:{},rows:new Map(),del:s.getAttribute('Del')==='1'};
+    for(const c of kids(s,'Cell'))sec.cells[c.getAttribute('N')]=c.getAttribute('V');
+    for(const r of kids(s,'Row')){const rc={};for(const c of kids(r,'Cell')){rc[c.getAttribute('N')]=c.getAttribute('V');if(c.getAttribute('F'))rc[c.getAttribute('N')+'$F']=c.getAttribute('F')}
+      sec.rows.set(r.getAttribute('N')??r.getAttribute('IX')??String(sec.rows.size),{T:r.getAttribute('T'),cells:rc,del:r.getAttribute('Del')==='1'})}
+    (sects[s.getAttribute('N')]??={})[s.getAttribute('IX')??'0']=sec}
+  const t=kid(el,'Text');
+  n={el,id:el.getAttribute('ID'),type:el.getAttribute('Type'),name:el.getAttribute('NameU')||el.getAttribute('Name')||'',master:el.getAttribute('Master'),ms:el.getAttribute('MasterShape'),
+    styles:{L:el.getAttribute('LineStyle'),F:el.getAttribute('FillStyle'),T:el.getAttribute('TextStyle')},cells,sects,text:t?t.textContent.replace(/\n$/,''):null,kids:kids(kid(el,'Shapes'),'Shape')};
+  NC.set(el,n);return n}
+
+let D=null;
+function mres(n,mctx){const mid=n.master??mctx;if(!mid)return null;const M=D.masters.get(mid);if(!M)return null;
+  if(n.ms){const e=M.byId.get(n.ms);return e?node(e):null}
+  return n.master&&M.top?node(M.top):null}
+function styV(id,k,f){const seen=new Set();while(id!=null&&!seen.has(id)){seen.add(id);const s=D.styles.get(id);if(!s)return;const v=f(s);if(v!=null&&v!=='')return v;id=s.styles[k]}}
+function C(it,name,k){for(const x of it.ch){const v=x.cells[name];if(v!=null&&v!=='')return v}
+  if(k)for(const x of it.ch){const id=x.styles[k];if(id!=null)return styV(id,k,s=>s.cells[name])}}
+function R(it,sect,name,k){const g=s=>s.sects[sect]?.['0']?.rows.get('0')?.cells[name];
+  for(const x of it.ch){const v=g(x);if(v!=null&&v!=='')return v}
+  if(k)for(const x of it.ch){const id=x.styles[k];if(id!=null)return styV(id,k,g)}}
+function geoms(it){const out=new Map(),clean=o=>Object.fromEntries(Object.entries(o).filter(e=>e[1]!=null));
+  for(const x of [...it.ch].reverse()){const g=x.sects.Geometry;if(!g)continue;
+    for(const [ix,s] of Object.entries(g)){if(s.del){out.delete(ix);continue}
+      let o=out.get(ix);if(!o){o={cells:{},rows:new Map()};out.set(ix,o)}
+      Object.assign(o.cells,clean(s.cells));
+      for(const [rk,r] of s.rows){if(r.del){o.rows.delete(rk);continue}const p=o.rows.get(rk);o.rows.set(rk,{T:r.T||p?.T,cells:{...(p?.cells||{}),...clean(r.cells)}})}}}
+  return [...out.entries()].sort((a,b)=>a[0]-b[0]).map(e=>e[1])}
+
+/* ---------- geometry ---------- */
+function thru(x0,y0,x1,y1,x2,y2){const d=2*(x0*(y1-y2)+x1*(y2-y0)+x2*(y0-y1));if(Math.abs(d)<1e-12)return [[x2,y2]];
+  const s0=x0*x0+y0*y0,s1=x1*x1+y1*y1,s2=x2*x2+y2*y2,ux=(s0*(y1-y2)+s1*(y2-y0)+s2*(y0-y1))/d,uy=(s0*(x2-x1)+s1*(x0-x2)+s2*(x1-x0))/d,r=Math.hypot(x0-ux,y0-uy);
+  const a0=Math.atan2(y0-uy,x0-ux),T=2*Math.PI,nm=a=>((a-a0)%T+T)%T;
+  let e=nm(Math.atan2(y2-uy,x2-ux));const m=nm(Math.atan2(y1-uy,x1-ux));if(m>e)e-=T;
+  const N=Math.max(6,Math.ceil(Math.abs(e)/0.12)),pts=[];for(let i=1;i<N;i++){const a=a0+e*i/N;pts.push([ux+r*Math.cos(a),uy+r*Math.sin(a)])}pts.push([x2,y2]);return pts}
+function gpath(g,W,H,sx,sy){let d='',cx=0,cy=0,bx=0,by=0,open=false;const pts=[];
+  const near=(a,b,c,e)=>Math.abs(a-c)<1e-4&&Math.abs(b-e)<1e-4;
+  const close=()=>{if(d){if(near(cx,cy,bx,by))d+='Z';else open=true}};
+  const M=(x,y)=>{close();d+=`M${f5(x)} ${f5(y)}`;cx=bx=x;cy=by=y;pts.push([x,y])};
+  const L=(x,y)=>{d+=`L${f5(x)} ${f5(y)}`;cx=x;cy=y;pts.push([x,y])};
+  const rows=[...g.rows.entries()].sort((a,b)=>num(a[0],0)-num(b[0],0));
+  for(const [,r] of rows){const c=r.cells,x=num(c.X,0),y=num(c.Y,0),A=num(c.A,0),B=num(c.B,0),Cc=num(c.C,0),Dd=num(c.D,1);
+    switch(r.T){
+      case 'MoveTo':M(x*sx,y*sy);break;
+      case 'RelMoveTo':M(x*W,y*H);break;
+      case 'LineTo':case 'SplineStart':case 'SplineKnot':case 'InfiniteLine':L(x*sx,y*sy);break;
+      case 'RelLineTo':L(x*W,y*H);break;
+      case 'ArcTo':{const X2=x*sx,Y2=y*sy,dx=X2-cx,dy=Y2-cy,ch=Math.hypot(dx,dy),bow=A*Math.sqrt(sx*sy);
+        if(Math.abs(bow)<1e-9||ch<1e-9){L(X2,Y2);break}
+        for(const p of thru(cx,cy,(cx+X2)/2+bow*dy/ch,(cy+Y2)/2-bow*dx/ch,X2,Y2))L(p[0],p[1]);break}
+      case 'EllipticalArcTo':case 'RelEllipticalArcTo':{const rel=r.T[0]==='R',kx=rel?W:sx,ky=rel?H:sy,X2=x*kx,Y2=y*ky,ax=A*kx,ay=B*ky,ratio=Dd*(kx/ky||1)||1,cs=Math.cos(Cc),sn=Math.sin(Cc);
+        const to=(px,py)=>[(px*cs+py*sn)/ratio,-px*sn+py*cs],back=(px,py)=>[px*ratio*cs-py*sn,px*ratio*sn+py*cs];
+        const [p0,p1,p2]=[to(cx,cy),to(ax,ay),to(X2,Y2)];
+        for(const p of thru(p0[0],p0[1],p1[0],p1[1],p2[0],p2[1])){const q=back(p[0],p[1]);L(q[0],q[1])}break}
+      case 'RelCubBezTo':d+=`C${f5(A*W)} ${f5(B*H)} ${f5(Cc*W)} ${f5(Dd*H)} ${f5(x*W)} ${f5(y*H)}`;pts.push([Cc*W,Dd*H],[x*W,y*H]);cx=x*W;cy=y*H;break;
+      case 'RelQuadBezTo':d+=`Q${f5(A*W)} ${f5(B*H)} ${f5(x*W)} ${f5(y*H)}`;pts.push([A*W,B*H],[x*W,y*H]);cx=x*W;cy=y*H;break;
+      case 'Ellipse':{const ox=x*sx,oy=y*sy,ux=A*sx-ox,uy=B*sy-oy,vx=Cc*sx-ox,vy=Dd*sy-oy;M(ox+ux,oy+uy);
+        for(let i=1;i<=64;i++){const t=i/64*2*Math.PI;L(ox+ux*Math.cos(t)+vx*Math.sin(t),oy+uy*Math.cos(t)+vy*Math.sin(t))}break}
+      case 'PolylineTo':case 'NURBSTo':{const F=(c.A$F||c.E$F||'').match(/-?\d*\.?\d+(?:e-?\d+)?/gi)?.map(Number)||[];
+        if(r.T==='PolylineTo'){const rx=F[0]===0,ry=F[1]===0;for(let i=2;i+1<F.length;i+=2)L(rx?F[i]*W:F[i]*sx,ry?F[i+1]*H:F[i+1]*sy)}
+        else{const rx=F[2]===0,ry=F[3]===0;for(let i=4;i+3<F.length;i+=4)L(rx?F[i]*W:F[i]*sx,ry?F[i+1]*H:F[i+1]*sy)}
+        L(x*sx,y*sy);break}
+    }}
+  close();return {d,open,pts}}
+
+/* ---------- text ---------- */
+const FONT="Geist, system-ui, -apple-system, 'Segoe UI', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans CJK KR', 'Noto Sans KR', sans-serif";
+const ctx=document.createElement('canvas').getContext('2d');
+function wrap(t,max,size,bold){ctx.font=`${bold?600:400} 100px ${FONT}`;const k=size/100,out=[];
+  for(const para of t.split(/\r?\n|\u2028|\u2029/)){if(max<size*2){out.push(para);continue}let line='';
+    for(const w of para.split(/(\s+)/)){const tryL=line+w;if(line&&ctx.measureText(tryL.trimEnd()).width*k>max){out.push(line.trimEnd());line=w.trimStart()}else line=tryL}
+    out.push(line.trimEnd())}
+  return out}
+
+/* ---------- render ---------- */
+let ITEMS=[];
+function rshape(el,mctx,path){
+  const n=node(el),m=mres(n,mctx),it={n,ch:m?[n,m]:[n]},mid=n.master??mctx;
+  const W=num(C(it,'Width'),0),H=num(C(it,'Height'),0);
+  const mW=m?num(m.cells.Width,W):W,mH=m?num(m.cells.Height,H):H;
+  const scaled=m&&!n.sects.Geometry,sx=scaled&&mW?W/mW:1,sy=scaled&&mH?H/mH:1;
+  const dim=(k,def,s)=>{const v=n.cells[k];if(v!=null&&v!=='')return num(v,def);const mv=m?.cells[k];return mv!=null&&mv!==''?num(mv,def)*s:def};
+  const px=num(C(it,'PinX'),0),py=num(C(it,'PinY'),0),lx=dim('LocPinX',W/2,sx),ly=dim('LocPinY',H/2,sy),ang=num(C(it,'Angle'),0),fx=C(it,'FlipX')==='1',fy=C(it,'FlipY')==='1';
+  const tr=`translate(${f5(px)} ${f5(py)})${ang?` rotate(${f5(ang*180/Math.PI)})`:''}${fx||fy?` scale(${fx?-1:1} ${fy?-1:1})`:''} translate(${f5(-lx)} ${f5(-ly)})`;
+  const lp=num(C(it,'LinePattern','L'),1),lc=col(C(it,'LineColor','L'))||'#000',lw=Math.max(num(C(it,'LineWeight','L'),0.01),0.004);
+  const fp=num(C(it,'FillPattern','F'),1),fc=col(C(it,'FillForegnd','F'))||'#ffffff',ft=num(C(it,'FillForegndTrans','F'),0);
+  const dash=lp>1?` stroke-dasharray="${lp===3?`${f5(lw)} ${f5(lw*2)}`:`${f5(lw*5)} ${f5(lw*3)}`}"`:'';
+  const k=ITEMS.length,text=n.text??m?.text??'';
+  const props=[];const ps={};for(const x of [...it.ch].reverse())for(const s of Object.values(x.sects.Property||{}))for(const [rk,r] of s.rows){ps[rk]={...(ps[rk]||{}),...Object.fromEntries(Object.entries(r.cells).filter(e=>e[1]!=null))}}
+  for(const [rk,c] of Object.entries(ps)){if(c.Value!=null&&c.Value!=='')props.push([c.Label||rk.replace(/^Prop\./,''),c.Value])}
+  ITEMS.push({k,name:n.name||m?.name||'',master:D.masters.get(mid)?.name||'',text,W,H,px,py,props,path:path+'/'+n.id,oneD:!!C(it,'BeginX')});
+  let s=`<g data-k="${k}" transform="${tr}">`;
+  for(const g of geoms(it)){if(g.cells.NoShow==='1')continue;const p=gpath(g,W,H,sx,sy);if(!p.d)continue;
+    const nf=g.cells.NoFill==='1'||p.open||fp===0,nl=g.cells.NoLine==='1'||lp===0;
+    s+=`<path d="${p.d}" fill="${nf?'none':fc}"${!nf&&ft?` fill-opacity="${f5(1-ft)}"`:''} stroke="${nl?'none':lc}" stroke-width="${f5(lw)}"${dash} stroke-linejoin="round" stroke-linecap="round"/>`;
+    if(!nl&&p.pts.length>1){for(const [key,a,b] of [['EndArrow',p.pts.at(-2),p.pts.at(-1)],['BeginArrow',p.pts[1],p.pts[0]]]){const v=num(C(it,key,'L'),0);if(!v)continue;
+      const sz=num(C(it,key+'Size','L'),2),len=0.06+0.025*sz,dx=b[0]-a[0],dy=b[1]-a[1],l=Math.hypot(dx,dy)||1,ux=dx/l,uy=dy/l,bx=b[0]-ux*len,by=b[1]-uy*len,w=len*0.4;
+      s+=`<path d="M${f5(b[0])} ${f5(b[1])}L${f5(bx-uy*w)} ${f5(by+ux*w)}L${f5(bx+uy*w)} ${f5(by-ux*w)}Z" fill="${lc}" stroke="${lc}" stroke-width="${f5(lw)}" stroke-linejoin="round"/>`}}}
+  const ch=n.kids.length?n.kids:(m?.kids||[]);
+  for(const c of ch)s+=rshape(c,mid,path+'/'+n.id);
+  if(text.trim()){
+    const tw=dim('TxtWidth',W,sx),th=dim('TxtHeight',H,sy),tpx=dim('TxtPinX',W/2,sx),tpy=dim('TxtPinY',H/2,sy),tlx=dim('TxtLocPinX',tw/2,sx),tly=dim('TxtLocPinY',th/2,sy),ta=num(C(it,'TxtAngle'),0);
+    const size=Math.max(num(R(it,'Character','Size','T'),0.1667),0.01),tc=col(R(it,'Character','Color','T'))||'#000',st=num(R(it,'Character','Style','T'),0),bold=!!(st&1);
+    const ha=num(R(it,'Paragraph','HorzAlign','T'),1),va=num(C(it,'VerticalAlign','T'),1);
+    const mg=k2=>num(C(it,k2,'T'),0.0556),lm=mg('LeftMargin'),rm=mg('RightMargin'),tm=mg('TopMargin'),bm=mg('BottomMargin');
+    const lines=wrap(text,tw-lm-rm,size,bold),lh=size*1.2,tot=lines.length*lh;
+    const y0=va===0?tm:va===2?th-bm-tot:(th-tot)/2,x=ha===0?lm:ha===2?tw-rm:tw/2,anc=ha===0?'start':ha===2?'end':'middle';
+    s+=`<g transform="translate(${f5(tpx)} ${f5(tpy)})${ta?` rotate(${f5(ta*180/Math.PI)})`:''} translate(${f5(-tlx)} ${f5(th-tly)}) scale(1 -1)"><text font-size="${f5(size)}" fill="${tc}" text-anchor="${anc}"${bold?' font-weight="600"':''}${st&2?' font-style="italic"':''}${st&4?' text-decoration="underline"':''} font-family="${FONT}">`
+      +lines.map((l,i)=>`<tspan x="${f5(x)}" y="${f5(y0+lh*i+lh/2)}" dominant-baseline="central">${esc(l)||' '}</tspan>`).join('')+`</text></g>`}
+  return s+'</g>'}
+
+function load(F){
+  const pp='visio/pages/pages.xml';if(!F[pp])throw new Error('No pages found. Is this a Visio drawing (.vsdx)?');
+  const masters=new Map(),styles=new Map();
+  const mp='visio/masters/masters.xml';
+  if(F[mp]){const r=rels(F,mp);for(const el of kids(X(F[mp]),'Master')){const f=F[r[rid(el)]];if(!f)continue;const root=X(f),byId=new Map();
+    for(const s of root.getElementsByTagName('Shape'))byId.set(s.getAttribute('ID'),s);
+    masters.set(el.getAttribute('ID'),{name:el.getAttribute('NameU')||el.getAttribute('Name')||'',top:kids(kid(root,'Shapes'),'Shape')[0],byId})}}
+  if(F['visio/document.xml'])for(const s of X(F['visio/document.xml']).getElementsByTagName('StyleSheet'))styles.set(s.getAttribute('ID'),node(s));
+  const r=rels(F,pp),pages=[];
+  for(const el of kids(X(F[pp]),'Page')){const ps=node(kid(el,'PageSheet')||el);
+    pages.push({id:el.getAttribute('ID'),name:el.getAttribute('NameU')||el.getAttribute('Name')||'Page',bg:el.getAttribute('Background')==='1',back:el.getAttribute('BackPage'),
+      w:num(ps.cells.PageWidth,8.5),h:num(ps.cells.PageHeight,11),path:r[rid(el)]})}
+  D={F,masters,styles,pages};
+}
+
+/* ---------- view ---------- */
+const sv=$('#sv'),stage=$('#stage'),selbox=$('#selbox');
+let cur=0,vb={x:0,y:0,w:10,h:10},sel=null,P=null;
+const dims=()=>[stage.clientWidth||1,stage.clientHeight||1];
+function apply(){const [cw,ch]=dims();vb.h=vb.w*ch/cw;sv.setAttribute('viewBox',`${vb.x} ${vb.y} ${vb.w} ${vb.h}`);$('#pct').textContent=Math.round(cw/vb.w/96*100)+'%';box()}
+function fit(){if(!P)return;const [cw,ch]=dims(),s=Math.min(cw/(P.w*1.08),ch/(P.h*1.08));vb.w=cw/s;vb.h=ch/s;vb.x=P.w/2-vb.w/2;vb.y=P.h/2-vb.h/2;apply()}
+function zoomAt(f,sx,sy){const [cw,ch]=dims();sx??=cw/2;sy??=ch/2;const px=vb.x+sx/cw*vb.w,py=vb.y+sy/ch*vb.h,nw=Math.min(Math.max(vb.w/f,0.05),2000);vb.w=nw;vb.h=nw*ch/cw;vb.x=px-sx/cw*vb.w;vb.y=py-sy/ch*vb.h;apply()}
+function box(){const el=sel!=null&&sv.querySelector(`[data-k="${sel}"]`);if(!el){selbox.style.display='none';return}
+  const a=el.getBoundingClientRect(),b=stage.getBoundingClientRect();Object.assign(selbox.style,{display:'block',left:a.left-b.left-4+'px',top:a.top-b.top-4+'px',width:a.width+8+'px',height:a.height+8+'px'})}
+function page(i){cur=i;P=D.pages[i];ITEMS=[];sel=null;let body='';
+  const top=pg=>{if(!pg?.path||!D.F[pg.path])return '';const root=X(D.F[pg.path]);return kids(kid(root,'Shapes'),'Shape').map(el=>rshape(el,null,pg.id)).join('')};
+  const chain=[];let b=P;const seen=new Set();while(b?.back!=null&&!seen.has(b.back)){seen.add(b.back);b=D.pages.find(p=>p.id===b.back);if(b)chain.unshift(b)}
+  for(const bp of chain){const n0=ITEMS.length;body+=top(bp);for(let j=n0;j<ITEMS.length;j++)ITEMS[j].bg=true}
+  body+=top(P);
+  sv.innerHTML=`<rect class="paper" x="0" y="0" width="${P.w}" height="${P.h}"/><g transform="matrix(1 0 0 -1 0 ${P.h})">${body}</g>`;
+  for(const t of document.querySelectorAll('.tab'))t.setAttribute('aria-selected',t.dataset.i==i);
+  fit();list();inspect()}
+function tabs(){$('#tabs').innerHTML=D.pages.map((p,i)=>`<button class="tab" role="tab" data-i="${i}" aria-selected="false">${esc(p.name)}${p.bg?' <i>background</i>':''}</button>`).join('')}
+function list(){const q=$('#q').value.trim().toLowerCase();
+  const rows=ITEMS.filter(t=>!t.bg&&(t.text.trim()||t.props.length)&&(!q||[t.text,t.name,t.master,...t.props.flat()].join(' ').toLowerCase().includes(q)));
+  $('#cnt').textContent=`· ${rows.length}`;
+  $('#list').innerHTML=rows.length?rows.map(t=>`<button class="li${t.k===sel?' on':''}" data-k="${t.k}"><b>${esc(t.text.trim().split('\n')[0]||t.name)}</b><small>${esc(t.master||t.name||'Shape')}${t.props.length?` · ${t.props.length} data field${t.props.length>1?'s':''}`:''}</small></button>`).join(''):`<p class="empty" style="padding:8px 10px">${q?'No shapes match.':'No labelled shapes on this page.'}</p>`}
+function inspect(){const t=ITEMS[sel];const el=$('#ins');
+  if(!t){el.innerHTML='<h2>Shape</h2><p class="empty">Click a shape to see its text, size and shape data.</p>';return}
+  const r=v=>`${(+v).toFixed(2)} in`;
+  el.innerHTML=`<h2>Shape</h2><h3>${esc(t.name||'Shape')}</h3><p class="sub">${esc(t.master?`Master: ${t.master}`:'No master')} · ID ${esc(t.path.split('/').pop())}</p>`
+    +(t.text.trim()?`<pre>${esc(t.text.trim())}</pre>`:'')
+    +`<dl>${t.oneD?'<dt>Type</dt><dd>Connector (1-D)</dd>':''}<dt>Size</dt><dd>${r(t.W)} × ${r(t.H)}</dd><dt>Position</dt><dd>${r(t.px)}, ${r(t.py)}</dd>${t.props.map(([a,b])=>`<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>`}
+function pick(k,zoom){sel=k;inspect();list();box();
+  if(zoom&&k!=null){const el=sv.querySelector(`[data-k="${k}"]`);if(!el)return;const a=el.getBoundingClientRect(),b=stage.getBoundingClientRect(),[cw,ch]=dims();
+    const cx=a.left-b.left+a.width/2,cy=a.top-b.top+a.height/2;vb.x+=(cx-cw/2)/cw*vb.w;vb.y+=(cy-ch/2)/ch*vb.h;apply()}}
+function note(t,err){const n=$('#note');n.textContent=t;n.className=err?'err':''}
+
+async function openFile(file){
+  try{note(`Opening ${file.name}…`);const F=await unzip(await file.arrayBuffer());load(F);
+    $('#fname').textContent=file.name;tabs();const first=D.pages.findIndex(p=>!p.bg);page(first<0?0:first);
+    note(`${D.pages.length} page${D.pages.length>1?'s':''} · ${D.masters.size} master shapes · read in your browser, nothing uploaded`)}
+  catch(e){note(e.message||'Could not read this file.',true)}}
+
+/* ---------- events ---------- */
+$('#fi').addEventListener('change',e=>{const f=e.target.files[0];if(f)openFile(f);e.target.value=''});
+addEventListener('dragover',e=>{e.preventDefault();document.body.classList.add('over')});
+addEventListener('dragleave',e=>{if(!e.relatedTarget)document.body.classList.remove('over')});
+addEventListener('drop',e=>{e.preventDefault();document.body.classList.remove('over');const f=e.dataTransfer.files[0];if(f)openFile(f)});
+$('#tabs').addEventListener('click',e=>{const t=e.target.closest('.tab');if(t)page(+t.dataset.i)});
+$('#list').addEventListener('click',e=>{const t=e.target.closest('.li');if(t)pick(+t.dataset.k,true)});
+$('#q').addEventListener('input',list);
+$('#zi').addEventListener('click',()=>zoomAt(1.25));
+$('#zo').addEventListener('click',()=>zoomAt(0.8));
+$('#fit').addEventListener('click',fit);
+stage.addEventListener('wheel',e=>{e.preventDefault();const b=stage.getBoundingClientRect();
+  const mouse=e.deltaMode!==0||(e.deltaX===0&&Math.abs(e.deltaY)>=50&&Number.isInteger(e.deltaY));
+  if(e.ctrlKey||e.metaKey||mouse)zoomAt(Math.exp(-Math.max(-100,Math.min(100,e.deltaY*(e.deltaMode?33:1)))*(e.ctrlKey?0.01:0.0025)),e.clientX-b.left,e.clientY-b.top);
+  else{const [cw]=dims();vb.x+=e.deltaX/cw*vb.w;vb.y+=e.deltaY/cw*vb.w;apply()}},{passive:false});
+const ptrs=new Map();let drag=null,pinch=null;
+stage.addEventListener('pointerdown',e=>{stage.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+  if(ptrs.size===1)drag={x:e.clientX,y:e.clientY,moved:false,t:e.target};
+  if(ptrs.size===2){const [a,b]=[...ptrs.values()];pinch=Math.hypot(a[0]-b[0],a[1]-b[1]);drag=null}});
+stage.addEventListener('pointermove',e=>{if(!ptrs.has(e.pointerId))return;const prev=ptrs.get(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);const [cw]=dims();
+  if(pinch&&ptrs.size===2){const [a,b]=[...ptrs.values()],d=Math.hypot(a[0]-b[0],a[1]-b[1]),r=stage.getBoundingClientRect();zoomAt(d/pinch,(a[0]+b[0])/2-r.left,(a[1]+b[1])/2-r.top);pinch=d;return}
+  if(!drag)return;if(Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>4){drag.moved=true;stage.classList.add('drag')}
+  if(drag.moved){vb.x-=(e.clientX-prev[0])/cw*vb.w;vb.y-=(e.clientY-prev[1])/cw*vb.w;apply()}});
+const up=e=>{ptrs.delete(e.pointerId);stage.classList.remove('drag');if(ptrs.size<2)pinch=null;
+  if(drag&&!drag.moved&&e.type==='pointerup'){const g=drag.t.closest?.('[data-k]');pick(g?+g.dataset.k:null,false)}drag=null};
+stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up);
+addEventListener('keydown',e=>{if(e.target.matches('input'))return;if(e.key==='+'||e.key==='=')zoomAt(1.25);else if(e.key==='-')zoomAt(0.8);else if(e.key==='0')fit();else if(e.key==='Escape')pick(null)});
+const ro=new ResizeObserver(()=>apply());ro.observe(stage);
+
+/* ---------- sample drawing (same parser path as a real file) ---------- */
+function sample(){
+  const c=(n,v)=>`<Cell N="${n}" V="${v}"/>`,cs=o=>Object.entries(o).map(([k,v])=>c(k,v)).join('');
+  const row=(t,ix,o)=>`<Row T="${t}" IX="${ix}">${cs(o)}</Row>`,sec=(ix,rows,o={})=>`<Section N="Geometry" IX="${ix}">${cs(o)}${rows.map((r,i)=>row(r[0],i+1,r[1])).join('')}</Section>`;
+  const rect=sec(0,[['RelMoveTo',{X:0,Y:0}],['RelLineTo',{X:1,Y:0}],['RelLineTo',{X:1,Y:1}],['RelLineTo',{X:0,Y:1}],['RelLineTo',{X:0,Y:0}]]);
+  const chr=o=>`<Section N="Character"><Row IX="0">${cs(o)}</Row></Section>`,par=o=>`<Section N="Paragraph"><Row IX="0">${cs(o)}</Row></Section>`;
+  const prop=o=>`<Section N="Property">${Object.entries(o).map(([k,v])=>`<Row N="Prop.${k}">${c('Label',k)}${c('Value',v)}</Row>`).join('')}</Section>`;
+  const box=(id,x,y,w,h)=>cs({PinX:x,PinY:y,Width:w,Height:h,LocPinX:w/2,LocPinY:h/2});
+  const shp=(id,a,body,text)=>`<Shape ID="${id}" ${a}>${body}${text!=null?`<Text>${esc(text)}</Text>`:''}</Shape>`;
+  const D3=(0.5/0.15).toFixed(4);
+  const cyl=sec(0,[['MoveTo',{X:0,Y:1.05}],['LineTo',{X:0,Y:0.15}],['EllipticalArcTo',{X:1,Y:0.15,A:0.5,B:0,C:0,D:D3}],['LineTo',{X:1,Y:1.05}],['EllipticalArcTo',{X:0,Y:1.05,A:0.5,B:1.2,C:0,D:D3}]])
+    +sec(1,[['MoveTo',{X:0,Y:1.05}],['EllipticalArcTo',{X:1,Y:1.05,A:0.5,B:0.9,C:0,D:D3}]],{NoFill:1});
+  const m1=`<MasterContents><Shapes>${shp(5,'Type="Shape" LineStyle="3" FillStyle="3" TextStyle="3"',box(0,0.5,0.5,1,1)+cs({LineColor:'#1f2329',LineWeight:0.0139,FillForegnd:'#ffffff'})+rect)}</Shapes></MasterContents>`;
+  const m2=`<MasterContents><Shapes>${shp(5,'Type="Shape" LineStyle="3" FillStyle="3" TextStyle="3"',box(0,0.5,0.6,1,1.2)+cs({LineColor:'#b4410f',LineWeight:0.0139,FillForegnd:'#ffe6d9',TxtPinY:0.5,TxtHeight:0.9})+cyl)}</Shapes></MasterContents>`;
+  let id=1;const S=[];
+  const rr=(w,h,r)=>{const b=r*(1-Math.SQRT1_2);return sec(0,[['MoveTo',{X:r,Y:0}],['LineTo',{X:w-r,Y:0}],['ArcTo',{X:w,Y:r,A:b}],['LineTo',{X:w,Y:h-r}],['ArcTo',{X:w-r,Y:h,A:b}],['LineTo',{X:r,Y:h}],['ArcTo',{X:0,Y:h-r,A:b}],['LineTo',{X:0,Y:r}],['ArcTo',{X:r,Y:0,A:b}]])};
+  S.push(shp(id++,'NameU="Container" Type="Shape"',box(0,6.75,3.35,7.9,5.1)+cs({LinePattern:2,LineColor:'#6b7078',LineWeight:0.0139,FillForegnd:'#f3f6fa',VerticalAlign:0,TopMargin:0.12,LeftMargin:0.18})+rr(7.9,5.1,0.18)+chr({Size:0.1389,Color:'#4b5058',Style:1})+par({HorzAlign:0}),'Production VPC · eu-west-1'));
+  const proc=(name,x,y,t,data,fill)=>S.push(shp(id++,`NameU="${name}" Type="Shape" Master="1"`,box(0,x,y,1.7,0.8)+(fill?cs({FillForegnd:fill}):'')+(data?prop(data):''),t));
+  proc('Process',1.35,3.6,'Web client\nReact SPA',{Owner:'Frontend team',Hosting:'CDN'});
+  proc('Process',4.1,3.6,'API gateway',{Owner:'Platform team','Rate limit':'1,200 req/s'},'#eef3ff');
+  proc('Process',7.0,5.0,'Auth service',{Owner:'Identity team',Runtime:'Go 1.23',Replicas:'2'});
+  proc('Process',7.0,2.2,'Orders service',{Owner:'Payments team',Runtime:'Go 1.23',Replicas:'3'});
+  const db=(x,y,t,data)=>S.push(shp(id++,'NameU="Database" Type="Shape" Master="2"',box(0,x,y,1.3,1.25)+prop(data),t));
+  db(9.85,5.0,'Session cache\nRedis',{Engine:'Redis 7',Size:'cache.r7g.large'});
+  db(9.85,2.2,'Orders DB\nPostgreSQL',{Engine:'PostgreSQL 16',Storage:'500 GB',Backups:'Daily, 14 days'});
+  const conn=(pts,label,both)=>{const [bx,by]=pts[0],[ex,ey]=pts.at(-1),W=Math.hypot(ex-bx,ey-by),a=Math.atan2(ey-by,ex-bx),co=Math.cos(-a),si=Math.sin(-a);
+    const loc=([x,y])=>{const dx=x-bx,dy=y-by;return {X:+(dx*co-dy*si).toFixed(5),Y:+(dx*si+dy*co).toFixed(5)}};
+    S.push(shp(id++,'NameU="Dynamic connector" Type="Shape"',cs({PinX:(bx+ex)/2,PinY:(by+ey)/2,Width:W,Height:0,LocPinX:W/2,LocPinY:0,Angle:a,BeginX:bx,BeginY:by,EndX:ex,EndY:ey,LineColor:'#3a3f47',LineWeight:0.0139,EndArrow:4,BeginArrow:both?4:0,TxtAngle:-a,TxtWidth:1.2,TxtHeight:0.25,TxtPinY:0.16})
+      +sec(0,pts.map((p,i)=>[i?'LineTo':'MoveTo',loc(p)]),{NoFill:1})+chr({Size:0.1111,Color:'#4b5058'}),label))};
+  conn([[2.2,3.6],[3.25,3.6]],'HTTPS',false);
+  conn([[4.95,3.75],[5.55,3.75],[5.55,5.0],[6.15,5.0]],'',false);
+  conn([[4.95,3.45],[5.55,3.45],[5.55,2.2],[6.15,2.2]],'',false);
+  conn([[7.85,5.0],[9.2,5.0]],'tokens',true);
+  conn([[7.85,2.2],[9.2,2.2]],'SQL',true);
+  S.push(shp(id++,'NameU="Legend" Type="Group"',box(0,1.55,1.05,2.3,0.5)+
+    `<Shapes>${shp(id++,'Type="Shape"',box(0,0.2,0.25,0.3,0.3)+cs({LineColor:'#b4410f',LineWeight:0.0139,FillForegnd:'#ffe6d9'})+rect)}${shp(id++,'Type="Shape"',box(0,1.3,0.25,1.7,0.3)+cs({LinePattern:0,FillPattern:0})+rect+chr({Size:0.1111,Color:'#4b5058'})+par({HorzAlign:0}),'Managed data store')}</Shapes>`));
+  const doc=`<VisioDocument><StyleSheets><StyleSheet ID="3" NameU="Normal">${cs({LineColor:'#000000',LineWeight:0.01,LinePattern:1,FillForegnd:'#ffffff',FillPattern:1,VerticalAlign:1,LeftMargin:0.0556,RightMargin:0.0556,TopMargin:0.0556,BottomMargin:0.0556})}${chr({Size:0.1389,Color:'#1f2329'})}${par({HorzAlign:1})}</StyleSheet></StyleSheets></VisioDocument>`;
+  const rel=o=>`<Relationships>${Object.entries(o).map(([k,v])=>`<Relationship Id="${k}" Target="${v}"/>`).join('')}</Relationships>`;
+  return {'visio/document.xml':doc,
+    'visio/pages/pages.xml':`<Pages><Page ID="0" NameU="Architecture"><PageSheet>${cs({PageWidth:11,PageHeight:6.4})}</PageSheet><Rel r:id="rId1"/></Page></Pages>`,
+    'visio/pages/_rels/pages.xml.rels':rel({rId1:'page1.xml'}),
+    'visio/pages/page1.xml':`<PageContents><Shapes>${S.join('')}</Shapes></PageContents>`,
+    'visio/masters/masters.xml':`<Masters><Master ID="1" NameU="Process"><Rel r:id="rId1"/></Master><Master ID="2" NameU="Database"><Rel r:id="rId2"/></Master></Masters>`,
+    'visio/masters/_rels/masters.xml.rels':rel({rId1:'master1.xml',rId2:'master2.xml'}),
+    'visio/masters/master1.xml':m1,'visio/masters/master2.xml':m2};
+}
+/* the r: prefix in the sample needs a namespace for DOMParser */
+const fixNs=F=>{for(const k in F)if(F[k]&&/r:id/.test(F[k])&&!/xmlns:r=/.test(F[k]))F[k]=F[k].replace(/^<(\w+)/,'<$1 xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"');return F};
+try{load(fixNs(sample()));tabs();page(0);document.fonts?.ready.then(()=>{if($('#fname').textContent==='Sample diagram')page(cur)})}catch(e){note('Sample failed to load: '+e.message,true)}
+}
+</script>
+</body>
+</html>
