@@ -1,0 +1,956 @@
+"""Visio(vsdx·vsdm) 다이어그램 추출 MCP 서버
+
+로컬에서만 동작하는 stdio 방식 MCP 서버입니다.
+파일 내용은 이 프로세스가 실행되는 PC를 벗어나지 않고,
+AI에게는 이 서버가 반환하기로 한 텍스트만 전달됩니다.
+
+다이어그램을 그림이 아니라 구조로 돌려준다: 도형(글자·종류·도형 데이터), 컨테이너/스윔레인 소속,
+연결선(A → B : 라벨). 그림으로 보는 것보다 토큰이 훨씬 적고, 흐름을 그대로 따라갈 수 있다.
+vsdx 내부 XML을 직접 읽으므로 Visio가 없어도(macOS·Linux 포함) 동작한다.
+옛 .vsd(바이너리) 형식은 읽지 못한다 → Visio에서 .vsdx로 저장해서 쓴다.
+
+실행:
+    python visio_mcp_server.py
+
+AI 앱 설정 예 (claude_desktop_config.json 등):
+    {
+      "mcpServers": {
+        "visio": {
+          "command": "python",
+          "args": ["/path/to/visio_mcp_server.py"],
+          "env": {"VISIO_ALLOWED_DIRS": "/Users/me/Downloads"}
+        }
+      }
+    }
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import posixpath
+import re
+import sys
+import time
+import zipfile
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+try:
+    from mcp.server.mcpserver import MCPServer as _Server  # mcp >= 2.0
+except ModuleNotFoundError:
+    from mcp.server.fastmcp import FastMCP as _Server  # mcp < 2.0
+
+# 다이어그램에 붙여 넣은 그림 속 글자 OCR 엔진은 OS에 맞게 자동으로 고른다 (같은 폴더의 ocr_backends.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from PIL import Image as PILImage
+
+    import ocr_backends
+
+    OCR_IMPORTED = True
+except ImportError:
+    OCR_IMPORTED = False
+
+mcp = _Server("visio-reader", version="1.0.0")
+
+EXTS = (".vsdx", ".vsdm")
+LEGACY_EXTS = (".vsd", ".vss", ".vst")
+MAX_FILE_MB = 100
+MAX_PART_MB = 200  # 압축을 푼 XML 한 개의 최대 크기 (압축 폭탄 방지)
+DEFAULT_MAX_CHARS = 30000
+MAX_TEXT = 300
+MAX_SEARCH_HITS = 50
+SEARCH_BUDGET_S = 40.0
+SIMILAR_THRESHOLD = 0.6
+MAX_OCR_IMAGES_PER_CALL = 40
+OCR_MIN_EDGE = 100
+
+V = "http://schemas.microsoft.com/office/visio/2012/main"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PR = "http://schemas.openxmlformats.org/package/2006/relationships"
+_REL_ID = f"{{{R}}}id"
+
+_doc_cache: dict[str, "Doc"] = {}
+_ocr_cache: dict[str, str] = {}
+
+
+def _q(tag: str) -> str:
+    return f"{{{V}}}{tag}"
+
+
+# ---------------------------------------------------------------- 경로 · 공통
+
+def _allowed_dirs() -> list[Path]:
+    """VISIO_ALLOWED_DIRS 환경변수로 접근 가능 디렉터리를 제한한다 (여러 개는 OS 경로 구분자로).
+
+    설정하지 않으면 홈 디렉터리 전체가 허용된다. 사내에서 쓸 때는 반드시 지정하는 것을 권장한다.
+    """
+    raw = os.environ.get("VISIO_ALLOWED_DIRS", "")
+    if not raw:
+        return [Path.home()]
+    return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+
+
+def _resolve(path_str: str) -> Path:
+    """경로를 검증하고 해석한다. 허용 범위 밖이면 예외를 던진다."""
+    path = Path(path_str).expanduser()
+    if not path.is_absolute():
+        for base in _allowed_dirs():
+            candidate = (base / path).resolve()
+            if candidate.exists():
+                path = candidate
+                break
+        else:
+            path = path.resolve()
+    else:
+        path = path.resolve()
+
+    allowed = _allowed_dirs()
+    if not any(path == base or base in path.parents for base in allowed):
+        raise ValueError(
+            f"허용되지 않은 경로입니다: {path}\n"
+            f"허용 범위: {', '.join(str(b) for b in allowed)}"
+        )
+    return path
+
+
+def _visio_files(base: Path, legacy: bool = False) -> list[Path]:
+    exts = EXTS + (LEGACY_EXTS if legacy else ())
+    return sorted(
+        (p for p in base.iterdir()
+         if p.suffix.lower() in exts and not p.name.startswith("~$") and p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+
+
+def _file_key(path: Path) -> str:
+    st = path.stat()
+    return f"{path}|{st.st_mtime_ns}|{st.st_size}"
+
+
+def _clean(text: str) -> str:
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _search_pattern(needle: str) -> re.Pattern:
+    """소문자 검색어의 정규식. 4글자 이하 영문·숫자 검색어는 단어 단위로만 찾는다."""
+    pat = re.escape(needle)
+    if len(needle) <= 4:
+        if needle[0].isascii() and needle[0].isalnum():
+            pat = r"(?<![0-9a-z])" + pat
+        if needle[-1].isascii() and needle[-1].isalnum():
+            pat += r"(?![0-9a-z])"
+    return re.compile(pat)
+
+
+def _short(text: str, n: int = MAX_TEXT) -> str:
+    return text if len(text) <= n else text[:n] + "…"
+
+
+# ---------------------------------------------------------------- vsdx 읽기
+
+class Shape:
+    __slots__ = ("id", "name", "master", "text", "data", "links", "parent", "children", "one_d",
+                 "foreign", "image_rel", "x", "y", "w", "h", "container", "refs", "begin_arrow", "end_arrow")
+
+    def __init__(self, sid: str):
+        self.id = sid
+        self.name = self.master = self.text = ""
+        self.data: list[tuple[str, str]] = []
+        self.links: list[str] = []
+        self.parent: str | None = None
+        self.children: list[str] = []
+        self.one_d = self.foreign = self.container = False
+        self.image_rel = ""
+        self.x = self.y = self.w = self.h = 0.0
+        self.refs: set[str] = set()
+        self.begin_arrow = self.end_arrow = None
+
+
+class Page:
+    def __init__(self, index: int, name: str, background: bool):
+        self.index, self.name, self.background = index, name, background
+        self.shapes: dict[str, Shape] = {}
+        self.top: list[str] = []
+        self.ends: dict[str, dict[str, str]] = {}  # 연결선 id → {"begin": 도형 id, "end": 도형 id}
+        self.rels: dict[str, str] = {}  # 페이지 관계 rId → 패키지 안 경로 (그림)
+        self.member_of: dict[str, str] = {}  # 도형 id → 컨테이너 id
+
+
+class Doc:
+    def __init__(self, path: Path):
+        self.path = path
+        self.pages: list[Page] = []
+        self.title = ""
+
+
+def _read_part(z: zipfile.ZipFile, name: str) -> bytes:
+    info = z.getinfo(name)
+    if info.file_size > MAX_PART_MB * 1_048_576:
+        raise ValueError(f"파일 안의 {name} 이(가) 너무 큽니다.")
+    return z.read(name)
+
+
+def _rels(z: zipfile.ZipFile, part: str) -> dict[str, tuple[str, str]]:
+    """part의 관계: rId → (종류, 패키지 안 절대 경로)."""
+    folder, name = posixpath.split(part)
+    rel_path = posixpath.join(folder, "_rels", name + ".rels")
+    if rel_path not in z.namelist():
+        return {}
+    out = {}
+    for rel in ET.fromstring(_read_part(z, rel_path)).findall(f"{{{PR}}}Relationship"):
+        if rel.get("TargetMode") == "External":
+            continue
+        target = rel.get("Target", "")
+        full = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(folder, target))
+        out[rel.get("Id")] = (rel.get("Type", "").rsplit("/", 1)[-1], full)
+    return out
+
+
+def _cells(el) -> dict[str, ET.Element]:
+    return {c.get("N"): c for c in el.findall(_q("Cell"))}
+
+
+def _sections(el) -> dict[str, ET.Element]:
+    return {s.get("N"): s for s in el.findall(_q("Section"))}
+
+
+def _shape_text(el) -> str | None:
+    t = el.find(_q("Text"))
+    if t is None:
+        return None
+    raw = "".join(t.itertext())
+    return " ".join(line.strip() for line in raw.replace("\r", "\n").replace(" ", "\n").split("\n") if line.strip())
+
+
+def _rows(section) -> dict[str, dict[str, ET.Element]]:
+    """섹션의 행 이름(N 또는 IX) → 셀들. Del='1' 행은 삭제 표시."""
+    out = {}
+    if section is None:
+        return out
+    for row in section.findall(_q("Row")):
+        key = row.get("N") or row.get("IX") or str(len(out))
+        out[key] = {"__del__": row} if row.get("Del") == "1" else _cells(row)
+    return out
+
+
+def _merged_rows(inst, master, name: str) -> dict[str, dict[str, ET.Element]]:
+    """인스턴스 섹션을 마스터 섹션 위에 덮어쓴다 (도형 데이터·사용자 셀 상속)."""
+    base = _rows(_sections(master).get(name)) if master is not None else {}
+    for key, cells in _rows(_sections(inst).get(name)).items():
+        if "__del__" in cells:
+            base.pop(key, None)
+        else:
+            merged = dict(base.get(key, {}))
+            merged.update(cells)
+            base[key] = merged
+    return base
+
+
+def _v(cell) -> str:
+    return (cell.get("V") or "").strip() if cell is not None else ""
+
+
+def _num(cell) -> float:
+    try:
+        return float(cell.get("V")) if cell is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+_SHEET_REF = re.compile(r"Sheet\.(\d+)!")
+_ID_SUFFIX = re.compile(r"\[\d+\]")
+_CONTAINER_HINT = re.compile(r"container|swimlane|swim lane|컨테이너|스윔 ?레인|separator", re.I)
+
+
+def _master_shapes(z: zipfile.ZipFile, masters_part: str) -> tuple[dict[str, str], dict[str, dict]]:
+    """마스터 ID → 이름, 마스터 ID → {"top": 첫 도형, "byid": {도형 id: 도형}}."""
+    names, shapes = {}, {}
+    if not masters_part or masters_part not in z.namelist():
+        return names, shapes
+    rels = _rels(z, masters_part)
+    for m in ET.fromstring(_read_part(z, masters_part)).findall(_q("Master")):
+        mid = m.get("ID")
+        names[mid] = m.get("Name") or m.get("NameU") or ""
+        rel = m.find(_q("Rel"))
+        part = rels.get(rel.get(_REL_ID), ("", ""))[1] if rel is not None else ""
+        if not part or part not in z.namelist():
+            continue
+        root = ET.fromstring(_read_part(z, part))
+        top = root.find(f"{_q('Shapes')}/{_q('Shape')}")
+        byid = {s.get("ID"): s for s in root.iter(_q("Shape"))}
+        shapes[mid] = {"top": top, "byid": byid}
+    return names, shapes
+
+
+def _parse_shape(el, page: Page, parent: Shape | None, masters: tuple, inherited_master: str | None) -> Shape:
+    names, mshapes = masters
+    sid = el.get("ID")
+    s = Shape(sid)
+    s.parent = parent.id if parent else None
+    mid = el.get("Master") or inherited_master
+    mel = None
+    if mid and mid in mshapes:
+        if el.get("MasterShape"):
+            mel = mshapes[mid]["byid"].get(el.get("MasterShape"))
+        elif el.get("Master"):
+            mel = mshapes[mid]["top"]
+    s.master = names.get(el.get("Master"), "") if el.get("Master") else ""
+    s.name = el.get("Name") or el.get("NameU") or ""
+
+    cells = _cells(el)
+    mcells = _cells(mel) if mel is not None else {}
+
+    def cell(n):
+        return cells.get(n) if n in cells else mcells.get(n)
+
+    text = _shape_text(el)
+    if text is None and mel is not None:
+        text = _shape_text(mel)
+    s.text = text or ""
+    s.one_d = cell("BeginX") is not None and cell("EndX") is not None
+    s.foreign = el.get("Type") == "Foreign"
+    if s.foreign:
+        fd = el.find(_q("ForeignData"))
+        rel = fd.find(_q("Rel")) if fd is not None else None
+        if rel is not None:
+            s.image_rel = rel.get(_REL_ID) or ""
+    s.x, s.y, s.w, s.h = (_num(cell(n)) for n in ("PinX", "PinY", "Width", "Height"))
+    ba, ea = cell("BeginArrow"), cell("EndArrow")
+    s.begin_arrow = _num(ba) if ba is not None else None
+    s.end_arrow = _num(ea) if ea is not None else None
+    rel_cell = cells.get("Relationships")
+    if rel_cell is not None:
+        s.refs = set(_SHEET_REF.findall(rel_cell.get("F") or ""))
+
+    for key, row in _merged_rows(el, mel, "Property").items():
+        if "__del__" in row or _v(row.get("Invisible")) in ("1", "TRUE"):
+            continue
+        vcell = row.get("Value")
+        # F="No Formula"는 값을 넣지 않은 칸 (Visio 화면에는 빈칸으로 보인다).
+        if vcell is None or (vcell.get("F") or "") == "No Formula":
+            continue
+        value = _v(vcell)
+        if not value:
+            continue
+        label = _v(row.get("Label")) or key
+        s.data.append((label, _short(value, 120)))
+    for key, row in _merged_rows(el, mel, "Hyperlink").items():
+        addr = _v(row.get("Address")) or _v(row.get("SubAddress"))
+        if addr:
+            desc = _v(row.get("Description"))
+            s.links.append(f"{desc} <{addr}>" if desc and desc != addr else addr)
+    user = _merged_rows(el, mel, "User")
+    structure = _v(user.get("msvStructureType", {}).get("Value")).strip('"').lower()
+    categories = _v(user.get("msvShapeCategories", {}).get("Value"))
+    s.container = structure in ("container", "list") or bool(
+        _CONTAINER_HINT.search(f"{s.master} {categories}") and not s.one_d)
+
+    page.shapes[sid] = s
+    subs = el.find(_q("Shapes"))
+    if subs is not None:
+        for child in subs.findall(_q("Shape")):
+            c = _parse_shape(child, page, s, masters, mid)
+            s.children.append(c.id)
+    return s
+
+
+def _assign_containers(page: Page) -> None:
+    """도형의 컨테이너 소속을 정한다: Visio가 적어 둔 관계(Relationships 셀)를 먼저 쓰고,
+    없으면 위치(컨테이너 영역 안에 도형 중심이 있는지)로 판단한다. 가장 작은 컨테이너를 고른다."""
+    sh = page.shapes
+    conts = [c for c in page.top if sh[c].container]
+    if not conts:
+        return
+
+    def area(cid):
+        return sh[cid].w * sh[cid].h
+
+    for sid in page.top:
+        s = sh[sid]
+        if s.container and not s.refs:
+            continue
+        cands = set()
+        for r in s.refs:
+            if r in sh and sh[r].container and r != sid:
+                cands.add(r)
+        for cid in conts:
+            if sid in sh[cid].refs and not s.container:
+                cands.add(cid)
+        if not cands and not s.one_d:
+            for cid in conts:
+                c = sh[cid]
+                if cid != sid and abs(s.x - c.x) <= c.w / 2 and abs(s.y - c.y) <= c.h / 2 and area(cid) > s.w * s.h:
+                    cands.add(cid)
+        if s.container:  # 컨테이너 안의 컨테이너(교차 기능 순서도의 레인 등)는 더 큰 것에만
+            cands = {c for c in cands if area(c) > area(sid)}
+        if cands:
+            page.member_of[sid] = min(cands, key=area)
+
+
+def _load(path: Path) -> Doc:
+    key = _file_key(path)
+    if key in _doc_cache:
+        return _doc_cache[key]
+    doc = Doc(path)
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise ValueError(f"vsdx 파일로 열 수 없습니다: {path.name}. 암호·DRM이 걸렸거나 손상된 파일일 수 있습니다.")
+    with z:
+        names = z.namelist()
+        doc_part = "visio/document.xml"
+        drels = _rels(z, doc_part) if doc_part in names else {}
+        pages_part = next((p for t, p in drels.values() if t == "pages"), "visio/pages/pages.xml")
+        masters_part = next((p for t, p in drels.values() if t == "masters"), "visio/masters/masters.xml")
+        if pages_part not in names:
+            raise ValueError(f"Visio 페이지를 찾지 못했습니다: {path.name}")
+        masters = _master_shapes(z, masters_part)
+        if "docProps/core.xml" in names:
+            core = ET.fromstring(_read_part(z, "docProps/core.xml"))
+            doc.title = next((el.text or "" for el in core.iter() if el.tag.endswith("}title")), "").strip()
+
+        prels = _rels(z, pages_part)
+        for i, pel in enumerate(ET.fromstring(_read_part(z, pages_part)).findall(_q("Page")), start=1):
+            page = Page(i, pel.get("Name") or pel.get("NameU") or f"Page-{i}", pel.get("Background") == "1")
+            rel = pel.find(_q("Rel"))
+            part = prels.get(rel.get(_REL_ID), ("", ""))[1] if rel is not None else ""
+            if part and part in names:
+                page.rels = {k: p for k, (t, p) in _rels(z, part).items()}
+                root = ET.fromstring(_read_part(z, part))
+                shapes = root.find(_q("Shapes"))
+                if shapes is not None:
+                    for el in shapes.findall(_q("Shape")):
+                        page.top.append(_parse_shape(el, page, None, masters, None).id)
+                connects = root.find(_q("Connects"))
+                for c in connects.findall(_q("Connect")) if connects is not None else []:
+                    end = {"BeginX": "begin", "EndX": "end"}.get(c.get("FromCell", ""))
+                    if end and c.get("FromSheet") in page.shapes:
+                        page.ends.setdefault(c.get("FromSheet"), {})[end] = c.get("ToSheet")
+            _assign_containers(page)
+            doc.pages.append(page)
+    if len(_doc_cache) > 200:
+        _doc_cache.clear()
+    _doc_cache[key] = doc
+    return doc
+
+
+def _open(path: str) -> Doc:
+    file_path = _resolve(path)
+    if not file_path.is_file():
+        raise ValueError(f"파일이 없습니다: {file_path}")
+    ext = file_path.suffix.lower()
+    if ext in LEGACY_EXTS:
+        raise ValueError(
+            f"{file_path.name}: 옛 Visio 바이너리 형식({ext})은 읽지 못합니다. "
+            "Visio에서 '다른 이름으로 저장 → .vsdx'로 바꾸거나, LibreOffice Draw로 열어 .vsdx로 내보내세요."
+        )
+    if ext not in EXTS:
+        raise ValueError(f"지원하지 않는 형식입니다: {file_path.name} (가능: {', '.join(EXTS)})")
+    size_mb = file_path.stat().st_size / 1_048_576
+    if size_mb > MAX_FILE_MB:
+        raise ValueError(f"파일이 너무 큽니다 ({size_mb:.0f} MB > {MAX_FILE_MB} MB).")
+    try:
+        return _load(file_path)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"vsdx 파일을 해석하지 못했습니다: {file_path.name} ({type(exc).__name__}: {exc})")
+
+
+def _parse_pages(spec: str, doc: Doc, include_background: bool) -> list[Page]:
+    """"1,3", "2-4", 페이지 이름(쉼표 구분)으로 고른다. 비우면 전경 페이지 전부."""
+    if not spec.strip():
+        return [p for p in doc.pages if include_background or not p.background]
+    out: list[Page] = []
+    for part in [x.strip() for x in spec.split(",") if x.strip()]:
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            out += [p for p in doc.pages if a <= p.index <= b]
+        elif part.isdigit():
+            out += [p for p in doc.pages if p.index == int(part)]
+        else:
+            hit = [p for p in doc.pages if p.name.casefold() == part.casefold()]
+            if not hit:
+                raise ValueError(f"페이지를 찾지 못했습니다: {part}\n페이지: " +
+                                 ", ".join(f"{p.index}.{p.name}" for p in doc.pages))
+            out += hit
+    seen = set()
+    return [p for p in out if not (p.index in seen or seen.add(p.index))]
+
+
+# ---------------------------------------------------------------- 다이어그램 → 글
+
+def _connector_ids(page: Page) -> set[str]:
+    return set(page.ends) | {sid for sid, s in page.shapes.items() if s.one_d}
+
+
+def _label(page: Page, sid: str | None, n: int = 40) -> str:
+    """연결선 끝에 쓸 도형 이름: 글자 → 글자 있는 상위 그룹 → 마스터 이름. 뒤에 [id]."""
+    if sid is None or sid not in page.shapes:
+        return "(연결 안 됨)"
+    s = page.shapes[sid]
+    cur = s
+    while cur is not None and not cur.text:
+        cur = page.shapes.get(cur.parent) if cur.parent else None
+    base = cur.text if cur is not None else (s.master or s.name or "도형")
+    return f"{_short(base, n)}[{(cur or s).id}]"
+
+
+def _arrow(s: Shape) -> str:
+    b, e = s.begin_arrow, s.end_arrow
+    if b is None and e is None:
+        return "→"
+    b, e = (b or 0) > 0, (e or 0) > 0
+    return "↔" if b and e else "←" if b else "→" if e else "—"
+
+
+def _edges(page: Page) -> list[tuple[str, str, str, str]]:
+    """(시작 라벨, 화살표, 끝 라벨, 연결선 글자). 화면 순서(위→아래, 왼→오)로."""
+    out = []
+    for cid, ends in page.ends.items():
+        s = page.shapes[cid]
+        out.append(((-round(s.y, 2), round(s.x, 2)), _label(page, ends.get("begin")), _arrow(s),
+                    _label(page, ends.get("end")), s.text))
+    out.sort(key=lambda e: e[0])
+    return [e[1:] for e in out]
+
+
+def _worth(page: Page, sid: str, endpoints: set[str]) -> bool:
+    s = page.shapes[sid]
+    return bool(s.text or s.data or s.links or s.container or sid in endpoints
+                or any(_worth(page, c, endpoints) for c in s.children))
+
+
+def _order(page: Page, ids: list[str]) -> list[str]:
+    return sorted(ids, key=lambda i: (-round(page.shapes[i].y, 1), round(page.shapes[i].x, 1)))
+
+
+def _page_text(page: Page, include_data: bool = True) -> tuple[str, dict]:
+    sh = page.shapes
+    conns = _connector_ids(page)
+    endpoints = {v for e in page.ends.values() for v in e.values()}
+    stats = {"shapes": 0, "edges": len(page.ends), "images": 0, "skipped": 0}
+    lines: list[str] = []
+
+    def node(sid: str, depth: int) -> None:
+        s = sh[sid]
+        if s.foreign:
+            stats["images"] += 1
+        if sid in conns:
+            return
+        if not _worth(page, sid, endpoints):
+            if not s.foreign:
+                stats["skipped"] += 1
+            return
+        pad = "  " * depth
+        kind = f" ({s.master})" if s.master and s.master != s.text else ""
+        if s.text or sid in endpoints or s.data or s.links:
+            label = _short(s.text) if s.text else (s.name or "도형")
+            lines.append(f"{pad}- [{sid}] {label}{kind}")
+            stats["shapes"] += 1
+            if include_data and s.data:
+                lines.append(f"{pad}  · " + " | ".join(f"{k}: {v}" for k, v in s.data))
+            for link in s.links[:3]:
+                lines.append(f"{pad}  · 링크: {link}")
+            deeper = depth + 1
+        else:
+            deeper = depth
+        for c in _order(page, s.children):
+            node(c, deeper)
+
+    members: dict[str, list[str]] = {}
+    for sid, cid in page.member_of.items():
+        members.setdefault(cid, []).append(sid)
+    containers = [c for c in page.top if sh[c].container]
+
+    def container(cid: str, depth: int) -> None:
+        c = sh[cid]
+        title = c.text or c.master or "컨테이너"
+        lines.append(f"{'  ' * depth}[{_short(title, 80)}] (컨테이너 [{cid}])")
+        stats["shapes"] += 1
+        if include_data and c.data:
+            lines.append(f"{'  ' * depth}  · " + " | ".join(f"{k}: {v}" for k, v in c.data))
+        for sid in _order(page, members.get(cid, [])):
+            if sh[sid].container:
+                container(sid, depth + 1)
+            else:
+                node(sid, depth + 1)
+        for sub in _order(page, c.children):
+            node(sub, depth + 1)
+
+    for cid in _order(page, containers):
+        if cid not in page.member_of:
+            container(cid, 0)
+    loose = [sid for sid in page.top if sid not in page.member_of and not sh[sid].container]
+    if containers and any(_worth(page, s, endpoints) and s not in conns for s in loose):
+        lines.append("[컨테이너 밖]")
+        for sid in _order(page, loose):
+            node(sid, 1)
+    else:
+        for sid in _order(page, loose):
+            node(sid, 0)
+
+    edges = _edges(page)
+    if edges:
+        lines += ["", "연결:"]
+        for a, arrow, b, text in edges:
+            lines.append(f"- {a} {arrow} {b}" + (f" : {_short(text, 80)}" if text else ""))
+    lines_1d = [sid for sid in conns if sid not in page.ends and sh[sid].text]
+    if lines_1d:
+        lines += ["", "연결 안 된 선의 글자: " + " / ".join(_short(sh[s].text, 60) for s in _order(page, lines_1d))]
+    return "\n".join(lines), stats
+
+
+def _page_lines(page: Page) -> list[str]:
+    """비교·검색·지문용 평평한 줄 목록."""
+    out = []
+    for sid, s in page.shapes.items():
+        if s.text:
+            out.append(s.text)
+        out += [f"{k}: {v}" for k, v in s.data]
+    out += [f"{a} {arrow} {b} {t}".strip() for a, arrow, b, t in _edges(page)]
+    return out
+
+
+# ---------------------------------------------------------------- 도구
+
+@mcp.tool()
+def list_visio(directory: str = "~/Downloads") -> str:
+    """디렉터리의 Visio 파일(vsdx·vsdm) 목록: 페이지 수·페이지 이름·도형/연결 수, 그리고 내용이 같거나
+    비슷한 다른 파일. 옛 .vsd 파일도 보여주지만 읽으려면 .vsdx로 저장해야 한다.
+
+    Args:
+        directory: 검색할 디렉터리. 기본값은 다운로드 폴더.
+    """
+    try:
+        base = _resolve(directory)
+    except ValueError as exc:
+        return str(exc)
+    if not base.is_dir():
+        return f"디렉터리가 아닙니다: {base}"
+    files = _visio_files(base, legacy=True)
+    if not files:
+        return f"{base} 에 Visio 파일이 없습니다."
+
+    info = []
+    for p in files:
+        rec = {"path": p, "summary": "", "digest": None, "lines": set()}
+        try:
+            doc = _open(str(p))
+            fg = [pg for pg in doc.pages if not pg.background]
+            all_lines = [ln for pg in doc.pages for ln in _page_lines(pg)]
+            shapes = sum(len(pg.shapes) - len(_connector_ids(pg)) for pg in fg)
+            edges = sum(len(pg.ends) for pg in fg)
+            names = ", ".join(pg.name for pg in fg[:6]) + (f" 외 {len(fg) - 6}" if len(fg) > 6 else "")
+            rec["summary"] = f"페이지 {len(fg)} ({names}) · 도형 {shapes} · 연결 {edges}"
+            if doc.title:
+                rec["summary"] = f"'{_short(doc.title, 50)}' — " + rec["summary"]
+            rec["digest"] = hashlib.sha1("\n".join(sorted(all_lines)).encode("utf-8", "replace")).hexdigest()
+            rec["lines"] = set(all_lines)
+        except ValueError as exc:
+            rec["summary"] = str(exc).splitlines()[0]
+        info.append(rec)
+
+    lines = [f"{base} 의 Visio 파일 {len(files)}개:", ""]
+    for i, rec in enumerate(info):
+        st = rec["path"].stat()
+        mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+        line = f"- {rec['path'].name} ({st.st_size / 1_048_576:.1f} MB, 수정 {mtime}) — {rec['summary']}"
+        same = [o["path"].name for o in info[:i] if rec["digest"] and o["digest"] == rec["digest"]]
+        if same:
+            line += f"\n    ↳ 내용 동일: {same[0]}"
+        elif rec["lines"]:
+            best, best_name = 0.0, ""
+            for o in info[:i]:
+                if o["lines"] and o["digest"] != rec["digest"]:
+                    score = len(rec["lines"] & o["lines"]) / len(rec["lines"] | o["lines"])
+                    if score > best:
+                        best, best_name = score, o["path"].name
+            if best >= SIMILAR_THRESHOLD:
+                line += f"\n    ↳ 유사 ({best:.0%}): {best_name} — diff_visio로 차이만 확인 가능"
+        lines.append(line)
+    return _clean("\n".join(lines))
+
+
+@mcp.tool()
+def visio_outline(path: str) -> str:
+    """다이어그램의 구조만: 페이지마다 도형·연결·그림 수, 컨테이너/스윔레인 이름, 많이 쓴 도형 종류.
+    어떤 페이지를 read_visio로 읽을지 정할 때 먼저 쓴다."""
+    try:
+        doc = _open(path)
+    except ValueError as exc:
+        return str(exc)
+    lines = [f"# {doc.path.name}" + (f" — {doc.title}" if doc.title else "")]
+    for pg in doc.pages:
+        conns = _connector_ids(pg)
+        shapes = [s for sid, s in pg.shapes.items() if sid not in conns]
+        images = sum(s.foreign for s in shapes)
+        conts = [pg.shapes[c].text or pg.shapes[c].master or f"[{c}]" for c in _order(pg, [c for c in pg.top if pg.shapes[c].container])]
+        kinds = Counter(s.master for s in shapes if s.master and not s.container)
+        head = f"\n## p.{pg.index} {pg.name}" + (" (배경 페이지)" if pg.background else "")
+        body = f"도형 {len(shapes) - images} · 연결 {len(pg.ends)}" + (f" · 그림 {images} (ocr_visio로 읽기)" if images else "")
+        lines += [head, body]
+        if conts:
+            lines.append("컨테이너: " + ", ".join(_short(c, 40) for c in conts[:15]))
+        if kinds:
+            lines.append("도형 종류: " + ", ".join(f"{k} {n}" for k, n in kinds.most_common(8)))
+    return _clean("\n".join(lines))
+
+
+@mcp.tool()
+def read_visio(
+    path: str,
+    pages: str = "",
+    include_data: bool = True,
+    include_background: bool = False,
+    max_chars: int = DEFAULT_MAX_CHARS,
+) -> str:
+    """Visio 다이어그램을 구조로 읽는다: 도형([id] 글자 (도형 종류)), 도형 데이터, 컨테이너/스윔레인 소속,
+    연결(A[id] → B[id] : 선 라벨). 도형은 위→아래, 왼→오른쪽 순서. 글자·데이터 없는 장식 도형은 뺀다.
+
+    Args:
+        path: 파일 경로 (.vsdx, .vsdm).
+        pages: "1,3", "2-4" 또는 페이지 이름(쉼표 구분). 비우면 전경 페이지 전부.
+        include_data: 도형 데이터(Shape Data) 포함 여부.
+        include_background: 배경 페이지(제목 블록 등)도 포함.
+        max_chars: 응답 최대 글자 수. 넘으면 페이지 단위로 멈추고 이어 읽을 pages를 알려준다.
+
+    화살표: → 끝 쪽 화살표, ← 시작 쪽, ↔ 양쪽, — 화살표 없음 (화살표 정보가 없으면 그린 방향 →).
+    """
+    try:
+        doc = _open(path)
+        chosen = _parse_pages(pages, doc, include_background)
+    except ValueError as exc:
+        return str(exc)
+    out = [f"# {doc.path.name}" + (f" — {doc.title}" if doc.title else "")]
+    size = len(out[0])
+    images = []
+    for n, pg in enumerate(chosen):
+        body, stats = _page_text(pg, include_data)
+        block = f"\n## p.{pg.index} {pg.name}" + (" (배경)" if pg.background else "") + \
+                f" — 도형 {stats['shapes']} · 연결 {stats['edges']}\n" + (body or "(글자 있는 도형 없음)")
+        if stats["images"]:
+            images.append(pg.index)
+        if n and size + len(block) > max_chars:
+            rest = ",".join(str(p.index) for p in chosen[n:])
+            out.append(f"\n※ 응답 한도({max_chars}자)에서 멈췄습니다. 이어 읽기: pages=\"{rest}\"")
+            break
+        out.append(block)
+        size += len(block)
+    if images:
+        out.append(f"\n※ 그림이 있는 페이지: {', '.join(map(str, images))} — 그림 속 글자는 ocr_visio로 읽을 수 있습니다.")
+    return _clean("\n".join(out))
+
+
+@mcp.tool()
+def search_visio(query: str, path: str = "~/Downloads") -> str:
+    """파일 하나 또는 폴더 전체의 Visio 다이어그램에서 문구를 찾는다 (도형 글자·도형 데이터·연결선 라벨).
+    일치하는 도형마다 한 줄. 내용이 같은 사본 파일은 건너뛴다.
+
+    Args:
+        query: 찾을 문구 (대소문자 무시). 4글자 이하 영문·숫자는 단어 단위로만 일치.
+        path: 파일 또는 폴더. 기본값은 다운로드 폴더.
+    """
+    needle = query.strip().lower()
+    if not needle:
+        return "검색어가 비어 있습니다."
+    try:
+        target = _resolve(path)
+    except ValueError as exc:
+        return str(exc)
+    files = _visio_files(target) if target.is_dir() else [target] if target.is_file() else []
+    if not files:
+        return f"검색할 Visio 파일이 없습니다: {target}"
+
+    pat = _search_pattern(needle)
+    start = time.monotonic()
+    hits, total, seen, skipped, failed = [], 0, {}, [], []
+    for p in files:
+        if time.monotonic() - start > SEARCH_BUDGET_S:
+            failed.append(f"{p.name}(시간 한도)")
+            continue
+        try:
+            doc = _open(str(p))
+        except ValueError as exc:
+            if not target.is_dir():
+                return str(exc)
+            failed.append(p.name)
+            continue
+        digest = hashlib.sha1("\n".join(sorted(ln for pg in doc.pages for ln in _page_lines(pg)))
+                              .encode("utf-8", "replace")).hexdigest()
+        if digest in seen:
+            skipped.append(f"{p.name}(= {seen[digest]})")
+            continue
+        seen[digest] = p.name
+        for pg in doc.pages:
+            for sid, s in pg.shapes.items():
+                fields = [s.text] + [f"{k}: {v}" for k, v in s.data]
+                found = [f for f in fields if f and pat.search(f.lower())]
+                if not found:
+                    continue
+                total += 1
+                if len(hits) < MAX_SEARCH_HITS:
+                    where = f"{p.name} › p.{pg.index} {pg.name}"
+                    kind = "연결선" if sid in pg.ends else (s.master or "도형")
+                    hits.append(f"- {where} › [{sid}] ({kind}) {_short(' | '.join(found), 160)}")
+    lines = [f"'{query}' 검색: {total}곳 일치" + (f" (처음 {len(hits)}곳 표시)" if total > len(hits) else ""), ""]
+    lines += hits or ["(일치하는 곳이 없습니다)"]
+    if skipped:
+        lines += ["", "내용이 같아 건너뛴 사본: " + ", ".join(skipped)]
+    if failed:
+        lines += ["", "읽지 못한 파일: " + ", ".join(failed)]
+    return _clean("\n".join(lines))
+
+
+@mcp.tool()
+def diff_visio(path_a: str, path_b: str) -> str:
+    """두 다이어그램(버전)을 비교해 바뀐 것만: 페이지 추가·삭제, 도형 추가·삭제·글자/데이터 변경,
+    연결 추가·삭제. 두 파일을 통째로 읽는 것보다 훨씬 적게 든다. 페이지는 이름으로 짝짓는다.
+    """
+    try:
+        da, db = _open(path_a), _open(path_b)
+    except ValueError as exc:
+        return str(exc)
+
+    lines = [f"# 비교: {da.path.name} → {db.path.name}"]
+    pa = {p.name: p for p in da.pages}
+    pb = {p.name: p for p in db.pages}
+    if [n for n in pb if n not in pa]:
+        lines.append("페이지 추가: " + ", ".join(n for n in pb if n not in pa))
+    if [n for n in pa if n not in pb]:
+        lines.append("페이지 삭제: " + ", ".join(n for n in pa if n not in pb))
+
+    def nodes(pg: Page) -> dict[str, str]:
+        conns = _connector_ids(pg)
+        return {sid: s.text + (" {" + ", ".join(f"{k}: {v}" for k, v in s.data) + "}" if s.data else "")
+                for sid, s in pg.shapes.items() if sid not in conns and (s.text or s.data)}
+
+    changed = False
+    for name in [n for n in pa if n in pb]:
+        a, b = pa[name], pb[name]
+        na, nb = nodes(a), nodes(b)
+        out = []
+        removed = {k: v for k, v in na.items() if k not in nb}
+        added = {k: v for k, v in nb.items() if k not in na}
+        # 다시 그려 id만 바뀐 같은 도형은 변경으로 치지 않는다.
+        for k, v in list(removed.items()):
+            twin = next((j for j, w in added.items() if w == v), None)
+            if twin is not None:
+                del removed[k], added[twin]
+        for k in [k for k in na if k in nb and na[k] != nb[k]]:
+            out.append(f"~ [{k}] \"{_short(na[k], 100)}\" → \"{_short(nb[k], 100)}\"")
+        out += [f"- [{k}] {_short(v, 120)}" for k, v in removed.items()]
+        out += [f"+ [{k}] {_short(v, 120)}" for k, v in added.items()]
+
+        def edge_set(pg):
+            # id는 다시 그리면 바뀌므로 빼고 글자로 비교한다.
+            strip = _ID_SUFFIX.sub
+            return Counter(f"{strip('', x)} {arrow} {strip('', y)}" + (f" : {t}" if t else "")
+                           for x, arrow, y, t in _edges(pg))
+
+        ea, eb = edge_set(a), edge_set(b)
+        out += [f"- 연결 {e}" for e in (ea - eb).elements()]
+        out += [f"+ 연결 {e}" for e in (eb - ea).elements()]
+        if out:
+            changed = True
+            lines += ["", f"## {name}"] + out
+    if not changed and len(lines) == 1:
+        lines.append("\n도형 글자·데이터·연결은 바뀐 곳이 없습니다 (위치·서식 변화는 비교하지 않음).")
+    return _clean("\n".join(lines))
+
+
+def _ocr_ready() -> bool:
+    return OCR_IMPORTED and ocr_backends.available()
+
+
+def _ocr_status() -> str:
+    if not OCR_IMPORTED:
+        return "OCR을 쓸 수 없습니다: pillow가 설치되지 않았습니다 (pip install -r requirements.txt)."
+    return ocr_backends.status()
+
+
+@mcp.tool()
+def ocr_visio(path: str, pages: str = "", min_size: int = OCR_MIN_EDGE) -> str:
+    """다이어그램에 붙여 넣은 그림(스크린샷·스캔) 속 글자를 OCR로 읽는다.
+    OCR 엔진은 OS에 맞게 자동 선택된다 (macOS Vision / Windows OCR / RapidOCR / Tesseract).
+
+    Args:
+        path: 파일 경로.
+        pages: "1,3", "2-4" 또는 페이지 이름. 비우면 전경 페이지 전부.
+        min_size: 긴 변이 이보다 작은 그림(아이콘)은 건너뛴다.
+
+    EMF/WMF 같은 벡터 그림은 열 수 없어 건너뛴다.
+    """
+    try:
+        doc = _open(path)
+        chosen = _parse_pages(pages, doc, False)
+    except ValueError as exc:
+        return str(exc)
+    if not _ocr_ready():
+        return _ocr_status()
+    lines = [f"# {doc.path.name} — 그림 OCR ({ocr_backends.backend_name()})"]
+    done = skipped = 0
+    seen: set[str] = set()
+    with zipfile.ZipFile(doc.path) as z:
+        for pg in chosen:
+            part = []
+            for sid in _order(pg, [s for s, sh in pg.shapes.items() if sh.foreign and sh.image_rel]):
+                if done >= MAX_OCR_IMAGES_PER_CALL:
+                    break
+                media = pg.rels.get(pg.shapes[sid].image_rel)
+                if not media or media not in z.namelist():
+                    continue
+                blob = _read_part(z, media)
+                h = hashlib.sha1(blob).hexdigest()
+                if h in seen:
+                    continue
+                seen.add(h)
+                try:
+                    img = PILImage.open(io.BytesIO(blob))
+                    img.load()
+                except Exception:
+                    skipped += 1
+                    continue
+                if max(img.size) < min_size:
+                    skipped += 1
+                    continue
+                if h not in _ocr_cache:
+                    if img.mode not in ("RGB", "L"):
+                        rgba = img.convert("RGBA")
+                        bg = PILImage.new("RGB", img.size, "white")
+                        bg.paste(rgba, mask=rgba.getchannel("A"))
+                        img = bg
+                    _ocr_cache[h] = ocr_backends.recognize(img)
+                done += 1
+                part.append(f"[{sid} · {img.size[0]}×{img.size[1]}]\n{_ocr_cache[h] or '(글자 없음)'}")
+            if part:
+                lines += ["", f"## p.{pg.index} {pg.name}"] + part
+    if done == 0:
+        lines.append("\n읽을 그림이 없습니다." + (f" (작거나 열 수 없는 그림 {skipped}개 건너뜀)" if skipped else ""))
+    elif skipped:
+        lines.append(f"\n※ 작거나 열 수 없는 그림(EMF 등) {skipped}개는 건너뛰었습니다.")
+    return _clean("\n".join(lines))
+
+
+@mcp.prompt()
+def summarize_diagram(path: str) -> str:
+    """Visio 다이어그램을 업무용으로 요약하는 프롬프트 템플릿."""
+    return (
+        f"read_visio 도구로 '{path}' 를 읽고 다음 형식으로 정리해줘.\n\n"
+        "1. 이 다이어그램이 보여주는 것 (한 줄)\n"
+        "2. 흐름 순서 (시작 → 끝, 분기 조건 포함)\n"
+        "3. 담당(스윔레인/컨테이너)별 역할\n"
+        "4. 끊긴 연결·끝이 없는 흐름처럼 확인이 필요한 부분\n\n"
+        "원문에 없는 내용은 추측하지 말고 '불명확'으로 표시해줘."
+    )
+
+
+if __name__ == "__main__":
+    mcp.run()

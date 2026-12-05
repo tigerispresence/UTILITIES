@@ -1,0 +1,18 @@
+mcp==2.3.0
+openpyxl==3.1.5
+xlrd==2.0.2
+pillow==13.0.0
+# Python 3.11 이상 필요 (pillow·fonttools·onnxruntime 최신판이 3.10을 지원하지 않음)
+# OCR 엔진 — OS에 맞는 것만 설치된다 (ocr_backends.py가 자동 선택, SETUP.md의 OCR 절 참고)
+pyobjc-framework-Vision==13.1; sys_platform == "darwin"
+winrt-runtime>=3.0; sys_platform == "win32"
+winrt-Windows.Foundation>=3.0; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=3.0; sys_platform == "win32"
+winrt-Windows.Globalization>=3.0; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging>=3.0; sys_platform == "win32"
+winrt-Windows.Media.Ocr>=3.0; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=3.0; sys_platform == "win32"
+rapidocr==3.10.0; sys_platform != "darwin" and platform_machine != "ARM64"
+onnxruntime==1.32.0; sys_platform != "darwin" and platform_machine != "ARM64"
+# Windows ARM64는 RapidOCR 의존성(pyclipper) 휠이 없어 Windows OCR만 쓴다
+# 선택: Tesseract를 쓰려면 Tesseract 프로그램 설치 후 pip install pytesseract
