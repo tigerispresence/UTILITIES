@@ -14,3 +14,9 @@ OCR(한국어·영어)은 OS에 맞는 엔진을 자동으로 고른다: macOS V
 | [visio-mcp](visio-mcp/) | `list_visio` · `visio_outline` · `read_visio` · `search_visio` · `diff_visio` · `ocr_visio` |
 
 설치와 등록 방법은 각 폴더의 `SETUP.md` 참고.
+
+## 브라우저 도구
+
+| 폴더 | 내용 |
+|---|---|
+| [visio-viewer](visio-viewer/) | `.vsdx` 다이어그램을 브라우저에서 보는 단일 HTML 파일 (설치·업로드 없음) |
