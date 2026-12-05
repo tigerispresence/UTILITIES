@@ -3,7 +3,8 @@
 ## MCP 서버
 
 로컬 문서를 AI(Claude 등)가 적은 토큰으로 읽도록 하는 stdio MCP 서버. 파일은 PC 밖으로 나가지 않고,
-`*_ALLOWED_DIRS` 로 지정한 폴더 밖은 거부한다. OCR은 macOS Vision을 쓴다 (한국어·영어).
+`*_ALLOWED_DIRS` 로 지정한 폴더 밖은 거부한다. macOS · Windows · Linux, Python 3.11 이상.
+OCR(한국어·영어)은 OS에 맞는 엔진을 자동으로 고른다: macOS Vision / Windows OCR / RapidOCR / Tesseract.
 
 | 폴더 | 도구 |
 |---|---|

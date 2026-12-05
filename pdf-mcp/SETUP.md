@@ -6,8 +6,17 @@
     /opt/homebrew/bin/python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
 
-Windows는 `.venv\Scripts\pip install -r requirements.txt`, 서버 실행 파일은 `.venv\Scripts\python.exe` 입니다.
-Linux에는 Claude 앱이 없으므로 Claude Code로 등록합니다.
+Python 3.11 이상이 필요합니다 (3.10 이하는 pip 설치 단계에서 실패).
+
+- macOS: 위 명령 (Intel Mac의 Homebrew python은 `/usr/local/bin/python3`)
+- Windows (PowerShell):
+
+      py -3.12 -m venv .venv
+      .venv\Scripts\pip install -r requirements.txt
+
+  서버 실행 파일은 `.venv\Scripts\python.exe`
+- Linux: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
+  (Debian/Ubuntu는 먼저 `sudo apt install python3-venv`). Linux용 Claude 앱은 없으므로 Claude Code로 등록합니다.
 
 ## 등록
 
@@ -26,6 +35,11 @@ Claude 앱 (claude_desktop_config.json 의 "mcpServers"):
     }
 
 Claude 앱은 완전히 종료(Cmd+Q) 후 재실행해야 반영됩니다.
+
+Windows:
+- 설정 파일 위치: `%APPDATA%\Claude\claude_desktop_config.json`
+- JSON 안의 경로는 `\\`로 적습니다: `"C:\\Users\\me\\Downloads"`
+- 허용 폴더 여러 개는 Windows에서 `;`, macOS·Linux에서 `:`로 구분합니다.
 
 ## 기능
 
@@ -74,6 +88,7 @@ Claude 앱은 완전히 종료(Cmd+Q) 후 재실행해야 반영됩니다.
 - RapidOCR은 처음 OCR할 때 한국어 모델을 내려받습니다 (인터넷 한 번 필요). 작은 한글을 위해 이미지를 키워 읽으므로
   Vision보다 느립니다 (페이지당 1~3초).
 - Linux의 RapidOCR(onnxruntime)은 glibc 2.28 이상이 필요합니다 (Ubuntu 20.04+, Debian 10+, RHEL 8+).
+- Windows ARM64(Snapdragon 노트북 등)는 RapidOCR이 설치되지 않아 Windows OCR만 씁니다 (언어 팩 필요).
 - Tesseract(선택): Tesseract와 한국어 데이터 설치 (예: `apt install tesseract-ocr tesseract-ocr-kor`) 후 `pip install pytesseract`.
   실행 파일이 PATH에 없으면 `TESSERACT_CMD`에 경로 지정.
 - 엔진 강제: 환경변수 `OCR_BACKEND=vision|windows|rapidocr|tesseract` (Claude Code 등록 시 `-e OCR_BACKEND=...`).
