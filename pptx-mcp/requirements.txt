@@ -1,0 +1,5 @@
+mcp==2.3.0
+python-pptx==1.0.2
+pillow==13.0.0
+# 그림 OCR (macOS 전용). 없으면 OCR만 꺼지고 나머지는 동작
+pyobjc-framework-Vision==13.1; sys_platform == "darwin"
