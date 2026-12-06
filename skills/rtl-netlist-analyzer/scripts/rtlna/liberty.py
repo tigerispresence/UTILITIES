@@ -5,7 +5,6 @@ groups (clocked_on / enable / clear / preset), integrated clock gating role,
 combinational related_pin arcs, and a rough average cell delay (mean of the
 cell_rise/cell_fall table values) for relative clock-latency estimates.
 """
-import gzip
 import hashlib
 import json
 import os
@@ -55,11 +54,9 @@ def _unq(s):
 
 
 def _read(path):
-    if path.endswith('.gz'):
-        with gzip.open(path, 'rt', errors='replace') as f:
-            return f.read()
-    with open(path, 'r', errors='replace') as f:
-        return f.read()
+    """Liberty text; a .gz is decompressed while streaming and refused past 12x its size (8 MB minimum) (gzip bombs)."""
+    from .vparse import read_text
+    return read_text(path, limit=2 << 30, gz_ratio=12, gz_floor=8 << 20)
 
 
 def parse_liberty(path, use_cache=True):
@@ -84,32 +81,71 @@ def parse_liberty(path, use_cache=True):
     return cells
 
 
+class _Stream:
+    """Tokens of the Liberty text read lazily through a sliding window: the parser only moves forward, so memory
+    stays bounded whatever the file size; the deadline is checked as tokens are produced."""
+
+    def __init__(self, text):
+        self._it = (m.group(0) for m in _TOK.finditer(text))
+        self.buf = []
+        self.base = 0               # index of buf[0]
+        self.done = False
+        self.count = 0
+
+    def _fill(self, k):
+        from .vparse import check_deadline
+        while not self.done and k >= self.base + len(self.buf):
+            for t in self._it:
+                if t.startswith('\\'):
+                    continue
+                self.buf.append(t)
+                self.count += 1
+                if not self.count & 0xFFFF:
+                    check_deadline('reading Liberty')
+                if k < self.base + len(self.buf):
+                    return
+            self.done = True
+
+    def has(self, k):
+        self._fill(k)
+        return k < self.base + len(self.buf)
+
+    def __getitem__(self, k):
+        self._fill(k)
+        k -= self.base
+        if 0 <= k < len(self.buf):
+            return self.buf[k]
+        return ''
+
+    def drop(self, k):
+        """Forget tokens before index k (the parser never looks back)."""
+        d = k - self.base
+        if d > 4096:
+            del self.buf[:d]
+            self.base = k
+
+
 def _parse(text):
     cells = {}
-    toks = [t for t in _TOK.findall(text) if not t.startswith('\\')]
-    n = len(toks)
-    stack = []                  # (group_name, args)
+    toks = _Stream(text)
+    stack = []                  # (group_name, args, index of the enclosing pin/bus/bundle group or -1)
     cell = None
     pins = []                   # current pin names
     timing = None               # dict for current timing group
     skip_depth = None           # inside test_cell etc.
     i = 0
-    while i < n:
+    while toks.has(i):
+        toks.drop(i)
         t = toks[i]
         if t == '}':
             if stack:
-                g, _ = stack.pop()
+                g, _, up = stack.pop()
                 if skip_depth is not None and len(stack) < skip_depth:
                     skip_depth = None
                 if g == 'cell':
                     cell = None
                 elif g in ('pin', 'bus', 'bundle') and skip_depth is None:
-                    pins = [p for p in pins] if any(s[0] in ('pin', 'bus', 'bundle') for s in stack) else []
-                    # restore pins of an enclosing bus
-                    for s in reversed(stack):
-                        if s[0] in ('pin', 'bus', 'bundle'):
-                            pins = s[1]
-                            break
+                    pins = stack[up][1] if 0 <= up < len(stack) else []     # pins of an enclosing bus
                 elif g == 'timing' and timing is not None and cell is not None and skip_depth is None:
                     tt = timing.get('timing_type', 'combinational')
                     if tt in ('combinational', 'combinational_rise', 'combinational_fall',
@@ -130,17 +166,17 @@ def _parse(text):
             i += 1
             continue
         name = t
-        nxt = toks[i + 1] if i + 1 < n else ''
+        nxt = toks[i + 1]
         if nxt == ':':
             j = i + 2
             vals = []
-            while j < n and toks[j] not in (';', '}') and not (j > i + 2 and toks[j + 1:j + 2] == [':']):
+            while toks.has(j) and toks[j] not in (';', '}') and not (j > i + 2 and toks[j + 1] == ':'):
                 vals.append(toks[j])
                 j += 1
-                if j < n and toks[j] == '\n':
+                if len(vals) > 100000:
                     break
             val = _unq(' '.join(vals))
-            i = j + 1 if j < n and toks[j] == ';' else j
+            i = j + 1 if toks[j] == ';' else j
             if skip_depth is not None or cell is None:
                 continue
             top = stack[-1][0] if stack else ''
@@ -181,13 +217,16 @@ def _parse(text):
         if nxt == '(':
             j = i + 2
             args = []
-            while j < n and toks[j] != ')':
-                if toks[j] != ',':
+            while toks.has(j) and toks[j] != ')':
+                if toks[j] != ',' and len(args) < 100000:
                     args.append(_unq(toks[j]))
                 j += 1
             j += 1
-            if j < n and toks[j] == '{':
-                stack.append((name, args))
+            if toks[j] == '{':
+                up = stack[-1][2] if stack else -1
+                if stack and stack[-1][0] in ('pin', 'bus', 'bundle'):
+                    up = len(stack) - 1
+                stack.append((name, args, up))
                 if skip_depth is None:
                     if name == 'cell' and args:
                         cell = LibCell(args[0])
@@ -199,7 +238,6 @@ def _parse(text):
                         skip_depth = len(stack)
                     elif cell is not None and name in ('pin', 'bus', 'bundle'):
                         pins = args
-                        stack[-1] = (name, args)
                         for p in pins:
                             cell.pins.setdefault(p, {'dir': None})
                     elif cell is not None and name in ('ff', 'ff_bank'):
@@ -219,7 +257,7 @@ def _parse(text):
                     nums = [float(x) for a in args for x in _NUM.findall(a)]
                     if nums:
                         cell.delays.append(nums[len(nums) // 2])
-                i = j + 1 if j < n and toks[j] == ';' else j
+                i = j + 1 if toks[j] == ';' else j
             continue
         i += 1
     return cells

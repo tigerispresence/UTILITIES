@@ -415,14 +415,21 @@ def _pin_on(spec: ShapeSpec, px: float, py: float) -> int:
     return len(spec.pins) - 1
 
 
+MAX_PAGES = 300      # 한 문서 페이지 상한
+
+
 def convert(path: str, slides: list[int] | None = None) -> tuple[list[Page], dict]:
     prs = Presentation(path)
     sw, sh = prs.slide_width / EMU, prs.slide_height / EMU
     pages, warnings = [], []
     stats = {"shapes": 0, "connectors": 0, "glued": 0, "pictures": 0, "skipped": 0}
+    want = set(slides) if slides is not None else None
     for idx, slide in enumerate(prs.slides, 1):
-        if slides and idx not in slides:
+        if want is not None and idx not in want:
             continue
+        if len(pages) >= MAX_PAGES:     # 출력 크기 예산 (회로도와 같은 페이지 상한)
+            warnings.append(f"슬라이드가 많아 앞의 {MAX_PAGES}장만 옮겼습니다 (slides로 고르세요)")
+            break
         theme = _theme(slide)
         title = ""
         try:

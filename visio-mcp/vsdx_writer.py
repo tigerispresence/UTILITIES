@@ -10,9 +10,16 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import importlib.util
 import os
+import re
+import shutil
+import tempfile
+import threading
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape, quoteattr
@@ -43,13 +50,21 @@ def _n(v: float) -> str:
     return "0" if s in ("", "-0") else s
 
 
+_XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def clean(text) -> str:
+    """XML 1.0에 쓸 수 없는 글자(제어 문자·짝 없는 서로게이트·U+FFFE/FFFF)를 '?'로 바꾼다."""
+    return _XML_BAD.sub("?", str(text))
+
+
 def cell(name: str, value, formula: str | None = None, unit: str | None = None) -> str:
-    v = _n(value) if isinstance(value, float) else str(value)
+    v = _n(value) if isinstance(value, float) else clean(value)
     out = f"<Cell N='{name}' V={quoteattr(v)}"
     if unit:
         out += f" U='{unit}'"
     if formula:
-        out += f" F={quoteattr(formula)}"
+        out += f" F={quoteattr(clean(formula))}"
     return out + "/>"
 
 
@@ -120,14 +135,18 @@ class ShapeSpec:
     bold: bool = False
     text_color: str | None = "#000000"
     text_below: bool = False  # 글자를 도형 아래에 (논리 게이트 이름 등)
+    text_above: bool = False  # 글자를 도형 위에 (아래쪽에 핀이 있는 MUX 등)
+    text_w: float = 0.0  # 위·아래 글자 칸 너비 (0이면 도형 너비에 맞춤)
     text_align: int | None = None  # 0 왼쪽, 1 가운데, 2 오른쪽
     valign: int | None = None  # 0 위, 1 가운데, 2 아래
+    text_margin: tuple[float, float] | None = None  # (왼쪽, 오른쪽) 글자 여백 인치
     angle: float = 0.0  # 라디안, 반시계
     flipx: bool = False
     flipy: bool = False
     rounding: float = 0.0
     children: list["ShapeSpec"] = field(default_factory=list)
     image: tuple[bytes, str] | None = None  # (바이트, 확장자) → Foreign 그림 도형
+    links: list[tuple[str, str]] = field(default_factory=list)  # (설명, 이 문서 안 페이지 이름) 하이퍼링크
     name: str = ""
     id: int = 0
 
@@ -178,7 +197,7 @@ class Page:
 # ---------------------------------------------------------------- XML 만들기
 
 def _text_xml(text: str) -> str:
-    return f"<Text>{escape(text)}</Text>" if text else ""
+    return f"<Text>{escape(clean(text))}</Text>" if text else ""
 
 
 def _props_xml(data: list[tuple[str, str]]) -> str:
@@ -193,7 +212,7 @@ def _props_xml(data: list[tuple[str, str]]) -> str:
 
 def _shape_xml(s: ShapeSpec, media: dict[int, str]) -> str:
     kind = "Group" if s.children else "Foreign" if s.image else "Shape"
-    out = [f"<Shape ID='{s.id}'" + (f" NameU={quoteattr(s.name)} Name={quoteattr(s.name)}" if s.name else "") +
+    out = [f"<Shape ID='{s.id}'" + (f" NameU={quoteattr(clean(s.name))} Name={quoteattr(clean(s.name))}" if s.name else "") +
            f" Type='{kind}' LineStyle='3' FillStyle='3' TextStyle='3'>",
            cell("PinX", float(s.x)), cell("PinY", float(s.y)), cell("Width", float(s.w)), cell("Height", float(s.h)),
            cell("LocPinX", s.w / 2, "Width*0.5"), cell("LocPinY", s.h / 2, "Height*0.5"),
@@ -213,12 +232,17 @@ def _shape_xml(s: ShapeSpec, media: dict[int, str]) -> str:
     if s.image:
         out += [cell("ImgOffsetX", 0.0, "ImgWidth*0"), cell("ImgOffsetY", 0.0, "ImgHeight*0"),
                 cell("ImgWidth", float(s.w), "Width*1"), cell("ImgHeight", float(s.h), "Height*1")]
-    if s.text_below:
-        out += [cell("TxtPinX", s.w / 2, "Width*0.5"), cell("TxtPinY", -0.12),
-                cell("TxtWidth", max(s.w * 2, 0.8)), cell("TxtHeight", 0.2),
-                cell("TxtLocPinX", max(s.w, 0.4), "TxtWidth*0.5"), cell("TxtLocPinY", 0.1, "TxtHeight*0.5")]
+    if s.text_below or s.text_above:
+        tw = s.text_w or max(s.w * 2, 0.8)
+        th = 0.2 + 0.12 * (s.text.count("\n") if s.text_w else 0)
+        dy = 0.02 + th / 2
+        out += [cell("TxtPinX", s.w / 2, "Width*0.5"), cell("TxtPinY", (s.h + dy) if s.text_above else -dy),
+                cell("TxtWidth", tw), cell("TxtHeight", th),
+                cell("TxtLocPinX", tw / 2, "TxtWidth*0.5"), cell("TxtLocPinY", th / 2, "TxtHeight*0.5")]
     if s.valign is not None:
         out.append(cell("VerticalAlign", s.valign))
+    if s.text_margin:
+        out += [cell("LeftMargin", float(s.text_margin[0]), unit="IN"), cell("RightMargin", float(s.text_margin[1]), unit="IN")]
     if s.text and (s.font_pt or s.text_color or s.bold):
         row = ""
         if s.font_pt:
@@ -231,6 +255,11 @@ def _shape_xml(s: ShapeSpec, media: dict[int, str]) -> str:
     if s.text and s.text_align is not None:
         out.append(f"<Section N='Paragraph'><Row IX='0'>{cell('HorzAlign', s.text_align)}</Row></Section>")
     out.append(_props_xml(s.data))
+    if s.links:
+        rows = "".join(f"<Row N='Row_{i + 1}'>{cell('Description', d)}{cell('Address', '')}{cell('SubAddress', sub)}"
+                       f"{cell('Frame', '')}{cell('NewWindow', 0)}{cell('Default', 1 if i == 0 else 0)}</Row>"
+                       for i, (d, sub) in enumerate(s.links))
+        out.append(f"<Section N='Hyperlink'>{rows}</Section>")
     if s.pins:
         rows = "".join(f"<Row IX='{i}'>{cell('X', rx * s.w, f'Width*{_n(rx)}')}{cell('Y', ry * s.h, f'Height*{_n(ry)}')}"
                        f"{cell('DirX', 0)}{cell('DirY', 0)}{cell('Type', 0)}{cell('AutoGen', 0)}</Row>"
@@ -335,8 +364,61 @@ def _all_shapes(shapes):
         yield from _all_shapes(s.children)
 
 
-def save(pages: list[Page], path: str, title: str = "") -> None:
-    """페이지들을 vsdx로 저장한다 (임시 파일에 쓴 뒤 바꿔치기)."""
+_LOCKS = [threading.Lock() for _ in range(64)]      # 같은 저장 경로 호출을 차례로 (경로 해시로 고른 잠금)
+
+
+@contextmanager
+def path_lock(path):
+    """같은 경로에 저장하는 호출(서버의 작업 스레드들)을 한 번에 하나씩 처리한다."""
+    key = os.path.normcase(os.path.realpath(str(path)))
+    lock = _LOCKS[int(hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()[:8], 16) % len(_LOCKS)]
+    with lock:
+        yield
+
+
+class ExistsError(ValueError):
+    """overwrite=false인데 저장하는 사이에 같은 이름 파일이 생겼다."""
+
+
+def _publish(tmp: str, path: str, overwrite: bool) -> None:
+    """임시 파일을 최종 이름으로. overwrite면 os.replace (원자적 바꿔치기). 아니면 새로 만들 때만:
+    os.link는 대상이 있으면 EEXIST로 실패한다 → 그 사이 생긴 파일을 절대 바꾸지 않는다. 하드 링크를 못 쓰는 파일
+    시스템이면 O_CREAT|O_EXCL|O_NOFOLLOW로 새 파일을 만들어 복사한다."""
+    if overwrite:
+        os.replace(tmp, path)
+        return
+    try:
+        os.link(tmp, path, follow_symlinks=False)
+    except FileExistsError:
+        raise ExistsError(f"이미 있는 파일입니다: {os.path.basename(path)} — 그리는 동안 같은 이름 파일이 생겨 저장하지 "
+                          "않았습니다 (덮어쓰려면 overwrite=true)")
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK, errno.ENOSYS,
+                             errno.EACCES):
+            raise
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(path, flags, 0o666)
+        except FileExistsError:
+            raise ExistsError(f"이미 있는 파일입니다: {os.path.basename(path)} — 그리는 동안 같은 이름 파일이 생겨 저장하지 "
+                              "않았습니다 (덮어쓰려면 overwrite=true)")
+        try:
+            with os.fdopen(fd, "wb") as dst, open(tmp, "rb") as src:
+                shutil.copyfileobj(src, dst)
+        except BaseException:
+            try:
+                os.unlink(path)      # 방금 우리가 만든 파일만 (O_EXCL로 만들었다)
+            except OSError:
+                pass
+            raise
+    os.unlink(tmp)
+
+
+def save(pages: list[Page], path: str, title: str = "", *, overwrite: bool = True, check=None, verify=None):
+    """페이지들을 vsdx로 저장한다: 같은 폴더의 임시 파일에 쓰고 → verify(임시 파일)로 다시 읽어 확인 → 최종 이름으로.
+    check: 페이지마다 부르는 시간 예산 확인 (넘으면 예외 → 임시 파일을 지우고 아무것도 남기지 않는다).
+    verify가 실패(예외)하면 최종 파일을 만들지 않는다 → overwrite=true여도 예전 파일이 그대로 남는다.
+    overwrite=false면 저장 순간에 같은 이름이 생겼어도 바꾸지 않는다 (ExistsError). verify의 결과를 돌려준다."""
     tpl = zipfile.ZipFile(template_path())
     keep = ["visio/document.xml", "visio/windows.xml", "visio/masters/masters.xml",
             "visio/masters/master1.xml", "visio/masters/_rels/masters.xml.rels"]
@@ -370,6 +452,8 @@ def save(pages: list[Page], path: str, title: str = "") -> None:
                 parts[f"visio/media/image{n_media}{ext}"] = s.image[0]
                 rels.append(f"<Relationship Id='{rid}' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/image' "
                             f"Target='../media/image{n_media}{ext}'/>")
+        if check is not None:
+            check()
         body = "".join(_shape_xml(s, media) for s in page.shapes) + "".join(_conn_xml(c) for c in page.conns)
         parts[f"visio/pages/page{i}.xml"] = (
             f"<?xml version='1.0' encoding='utf-8' ?><PageContents {NS}><Shapes>{body}</Shapes>"
@@ -377,7 +461,7 @@ def save(pages: list[Page], path: str, title: str = "") -> None:
         if rels:
             parts[f"visio/pages/_rels/page{i}.xml.rels"] = (
                 f"<?xml version='1.0' encoding='UTF-8' standalone='yes'?><Relationships xmlns='{REL_NS}'>{''.join(rels)}</Relationships>").encode()
-        name = quoteattr(page.name)
+        name = quoteattr(clean(page.name))
         page_entries.append(
             f"<Page ID='{i - 1}' NameU={name} Name={name}><PageSheet LineStyle='0' FillStyle='0' TextStyle='0'>"
             f"{cell('PageWidth', float(page.width))}{cell('PageHeight', float(page.height))}"
@@ -393,7 +477,7 @@ def save(pages: list[Page], path: str, title: str = "") -> None:
         "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><cp:coreProperties "
         "xmlns:cp='http://schemas.openxmlformats.org/package/2006/metadata/core-properties' xmlns:dc='http://purl.org/dc/elements/1.1/' "
         "xmlns:dcterms='http://purl.org/dc/terms/' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'>"
-        f"<dc:title>{escape(title)}</dc:title><dc:creator>visio-mcp</dc:creator>"
+        f"<dc:title>{escape(clean(title))}</dc:title><dc:creator>visio-mcp</dc:creator>"
         f"<dcterms:created xsi:type='dcterms:W3CDTF'>{now}</dcterms:created>"
         f"<dcterms:modified xsi:type='dcterms:W3CDTF'>{now}</dcterms:modified></cp:coreProperties>").encode("utf-8")
     parts["docProps/app.xml"] = (
@@ -416,9 +500,29 @@ def save(pages: list[Page], path: str, title: str = "") -> None:
         + "".join(f"<Default Extension='{e}' ContentType='{t}'/>" for e, t in defaults)
         + "".join(f"<Override PartName='{p}' ContentType='{t}'/>" for p, t in over) + "</Types>").encode()
 
-    tmp = path + ".tmp"
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("[Content_Types].xml", parts.pop("[Content_Types].xml"))
-        for name, data in parts.items():
-            z.writestr(name, data)
-    os.replace(tmp, path)
+    # 같은 폴더에 새 임시 파일 (O_EXCL, 이름 예측 불가, 심볼릭 링크를 따라가지 않음) → 확인 → 최종 이름 (_publish).
+    # 이미 있는 <이름>.tmp 같은 파일은 건드리지 않는다. 실패하면 임시 파일을 지운다.
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".visio-", suffix=".vsdx.part", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            with zipfile.ZipFile(fh, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("[Content_Types].xml", parts.pop("[Content_Types].xml"))
+                for k, (name, data) in enumerate(parts.items()):
+                    if check is not None and k % 8 == 0:
+                        check()
+                    z.writestr(name, data)
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp, 0o666 & ~umask)       # mkstemp은 0600 → 보통 파일 권한으로
+        result = verify(tmp) if verify is not None else None
+        if check is not None:
+            check()
+        _publish(tmp, path, overwrite)
+        return result
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise

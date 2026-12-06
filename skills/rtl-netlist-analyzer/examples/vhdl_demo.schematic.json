@@ -1,0 +1,643 @@
+{
+ "schema": "rtlna-schematic/1",
+ "top": "vhdl_demo",
+ "root": "",
+ "flatten": false,
+ "depth": null,
+ "truncated": false,
+ "views": [
+  {
+   "path": "",
+   "module": "vhdl_demo",
+   "lang": "vhdl",
+   "src": "vhdl_demo.vhd:30",
+   "ports": [
+    {
+     "name": "clk_a",
+     "dir": "in",
+     "width": 1,
+     "net": "clk_a"
+    },
+    {
+     "name": "clk_b",
+     "dir": "in",
+     "width": 1,
+     "net": "clk_b"
+    },
+    {
+     "name": "rst_n",
+     "dir": "in",
+     "width": 1,
+     "net": "rst_n"
+    },
+    {
+     "name": "load",
+     "dir": "in",
+     "width": 1,
+     "net": "load"
+    },
+    {
+     "name": "din",
+     "dir": "in",
+     "width": 8,
+     "net": "din"
+    },
+    {
+     "name": "cnt_o",
+     "dir": "out",
+     "width": 8,
+     "net": "cnt_o"
+    },
+    {
+     "name": "flag_b",
+     "dir": "out",
+     "width": 1,
+     "net": "flag_b"
+    },
+    {
+     "name": "lo_o",
+     "dir": "out",
+     "width": 4,
+     "net": "lo_o"
+    },
+    {
+     "name": "hi_o",
+     "dir": "out",
+     "width": 4,
+     "net": "hi_o"
+    }
+   ],
+   "nets": [
+    {
+     "name": "clk_a",
+     "width": 1,
+     "clock": true
+    },
+    {
+     "name": "clk_b",
+     "width": 1,
+     "clock": true
+    },
+    {
+     "name": "rst_n",
+     "width": 1,
+     "reset": true
+    },
+    {
+     "name": "load",
+     "width": 1
+    },
+    {
+     "name": "din",
+     "width": 8
+    },
+    {
+     "name": "cnt_o",
+     "width": 8
+    },
+    {
+     "name": "flag_b",
+     "width": 1
+    },
+    {
+     "name": "lo_o",
+     "width": 4
+    },
+    {
+     "name": "hi_o",
+     "width": 4
+    },
+    {
+     "name": "cnt",
+     "width": 8
+    },
+    {
+     "name": "meta",
+     "width": 1
+    },
+    {
+     "name": "sync",
+     "width": 1
+    },
+    {
+     "name": "$n1",
+     "width": 1,
+     "temp": true
+    },
+    {
+     "name": "$n2",
+     "width": 8,
+     "temp": true
+    },
+    {
+     "name": "$mux3",
+     "width": 8,
+     "temp": true
+    }
+   ],
+   "cells": [
+    {
+     "id": "c1",
+     "name": "eq_L42",
+     "type": "EQ",
+     "width": 1,
+     "src": "vhdl_demo.vhd:42",
+     "pins": [
+      {
+       "name": "A",
+       "dir": "in",
+       "net": "load",
+       "width": 1
+      },
+      {
+       "name": "B",
+       "dir": "in",
+       "const": "1'b1",
+       "width": 1
+      },
+      {
+       "name": "Y",
+       "dir": "out",
+       "net": "$n1",
+       "width": 1
+      }
+     ],
+     "params": {
+      "op": "=="
+     }
+    },
+    {
+     "id": "c2",
+     "name": "add_L42",
+     "type": "ADD",
+     "width": 8,
+     "src": "vhdl_demo.vhd:42",
+     "pins": [
+      {
+       "name": "A",
+       "dir": "in",
+       "net": "cnt",
+       "width": 8
+      },
+      {
+       "name": "B",
+       "dir": "in",
+       "const": "1",
+       "width": 32
+      },
+      {
+       "name": "Y",
+       "dir": "out",
+       "net": "$n2",
+       "width": 8
+      }
+     ],
+     "params": {
+      "op": "+"
+     }
+    },
+    {
+     "id": "c3",
+     "name": "mux_L42",
+     "type": "MUX",
+     "width": 8,
+     "src": "vhdl_demo.vhd:42",
+     "pins": [
+      {
+       "name": "S",
+       "dir": "in",
+       "net": "$n1",
+       "width": 1
+      },
+      {
+       "name": "D1",
+       "dir": "in",
+       "net": "din",
+       "width": 8
+      },
+      {
+       "name": "D0",
+       "dir": "in",
+       "net": "$n2",
+       "width": 8
+      },
+      {
+       "name": "Y",
+       "dir": "out",
+       "net": "$mux3",
+       "width": 8
+      }
+     ],
+     "params": {
+      "inputs": 2
+     }
+    },
+    {
+     "id": "c4",
+     "name": "cnt_reg",
+     "type": "DFFR",
+     "width": 8,
+     "src": "vhdl_demo.vhd:42",
+     "pins": [
+      {
+       "name": "D",
+       "dir": "in",
+       "net": "$mux3",
+       "width": 8
+      },
+      {
+       "name": "CK",
+       "dir": "in",
+       "net": "clk_a",
+       "width": 1
+      },
+      {
+       "name": "R",
+       "dir": "in",
+       "net": "rst_n",
+       "width": 1
+      },
+      {
+       "name": "Q",
+       "dir": "out",
+       "net": "cnt",
+       "width": 8
+      }
+     ],
+     "params": {
+      "reset_value": "{8{1'b0}}"
+     }
+    },
+    {
+     "id": "c5",
+     "name": "assign_L54",
+     "type": "BUF",
+     "width": 8,
+     "src": "vhdl_demo.vhd:54",
+     "pins": [
+      {
+       "name": "A",
+       "dir": "in",
+       "net": "cnt",
+       "width": 8
+      },
+      {
+       "name": "Y",
+       "dir": "out",
+       "net": "cnt_o",
+       "width": 8
+      }
+     ]
+    },
+    {
+     "id": "c6",
+     "name": "meta_reg",
+     "type": "DFF",
+     "width": 1,
+     "src": "vhdl_demo.vhd:56",
+     "pins": [
+      {
+       "name": "D",
+       "dir": "in",
+       "net": "cnt",
+       "width": 1,
+       "bits": [
+        7,
+        7
+       ]
+      },
+      {
+       "name": "CK",
+       "dir": "in",
+       "net": "clk_b",
+       "width": 1
+      },
+      {
+       "name": "Q",
+       "dir": "out",
+       "net": "meta",
+       "width": 1
+      }
+     ]
+    },
+    {
+     "id": "c7",
+     "name": "sync_reg",
+     "type": "DFF",
+     "width": 1,
+     "src": "vhdl_demo.vhd:56",
+     "pins": [
+      {
+       "name": "D",
+       "dir": "in",
+       "net": "meta",
+       "width": 1
+      },
+      {
+       "name": "CK",
+       "dir": "in",
+       "net": "clk_b",
+       "width": 1
+      },
+      {
+       "name": "Q",
+       "dir": "out",
+       "net": "sync",
+       "width": 1
+      }
+     ]
+    },
+    {
+     "id": "c8",
+     "name": "assign_L63",
+     "type": "BUF",
+     "width": 1,
+     "src": "vhdl_demo.vhd:63",
+     "pins": [
+      {
+       "name": "A",
+       "dir": "in",
+       "net": "sync",
+       "width": 1
+      },
+      {
+       "name": "Y",
+       "dir": "out",
+       "net": "flag_b",
+       "width": 1
+      }
+     ]
+    },
+    {
+     "id": "c9",
+     "name": "u_lo",
+     "type": "INST",
+     "width": 0,
+     "src": "vhdl_demo.vhd:65",
+     "pins": [
+      {
+       "name": "clk",
+       "dir": "in",
+       "net": "clk_a",
+       "width": 1
+      },
+      {
+       "name": "rst_n",
+       "dir": "in",
+       "net": "rst_n",
+       "width": 1
+      },
+      {
+       "name": "d",
+       "dir": "in",
+       "net": "cnt",
+       "width": 4,
+       "bits": [
+        3,
+        0
+       ]
+      },
+      {
+       "name": "q",
+       "dir": "out",
+       "net": "lo_o",
+       "width": 4
+      }
+     ],
+     "params": {
+      "module": "demo_reg"
+     },
+     "instance_path": "u_lo",
+     "drawn": true
+    },
+    {
+     "id": "c10",
+     "name": "u_hi",
+     "type": "INST",
+     "width": 0,
+     "src": "vhdl_demo.vhd:66",
+     "pins": [
+      {
+       "name": "clk",
+       "dir": "in",
+       "net": "clk_a",
+       "width": 1
+      },
+      {
+       "name": "rst_n",
+       "dir": "in",
+       "net": "rst_n",
+       "width": 1
+      },
+      {
+       "name": "d",
+       "dir": "in",
+       "net": "cnt",
+       "width": 4,
+       "bits": [
+        7,
+        4
+       ]
+      },
+      {
+       "name": "q",
+       "dir": "out",
+       "net": "hi_o",
+       "width": 4
+      }
+     ],
+     "params": {
+      "module": "demo_reg"
+     },
+     "instance_path": "u_hi",
+     "drawn": true
+    }
+   ]
+  },
+  {
+   "path": "u_hi",
+   "module": "demo_reg",
+   "lang": "vhdl",
+   "src": "vhdl_demo.vhd:8",
+   "ports": [
+    {
+     "name": "clk",
+     "dir": "in",
+     "width": 1,
+     "net": "clk"
+    },
+    {
+     "name": "rst_n",
+     "dir": "in",
+     "width": 1,
+     "net": "rst_n"
+    },
+    {
+     "name": "d",
+     "dir": "in",
+     "width": 4,
+     "net": "d"
+    },
+    {
+     "name": "q",
+     "dir": "out",
+     "width": 4,
+     "net": "q"
+    }
+   ],
+   "nets": [
+    {
+     "name": "clk",
+     "width": 1,
+     "clock": true
+    },
+    {
+     "name": "rst_n",
+     "width": 1,
+     "reset": true
+    },
+    {
+     "name": "d",
+     "width": 4
+    },
+    {
+     "name": "q",
+     "width": 4
+    }
+   ],
+   "cells": [
+    {
+     "id": "c1",
+     "name": "q_reg",
+     "type": "DFFR",
+     "width": 4,
+     "src": "vhdl_demo.vhd:16",
+     "pins": [
+      {
+       "name": "D",
+       "dir": "in",
+       "net": "d",
+       "width": 4
+      },
+      {
+       "name": "CK",
+       "dir": "in",
+       "net": "clk",
+       "width": 1
+      },
+      {
+       "name": "R",
+       "dir": "in",
+       "net": "rst_n",
+       "width": 1
+      },
+      {
+       "name": "Q",
+       "dir": "out",
+       "net": "q",
+       "width": 4
+      }
+     ],
+     "params": {
+      "reset_value": "{4{1'b0}}"
+     }
+    }
+   ]
+  },
+  {
+   "path": "u_lo",
+   "module": "demo_reg",
+   "lang": "vhdl",
+   "src": "vhdl_demo.vhd:8",
+   "ports": [
+    {
+     "name": "clk",
+     "dir": "in",
+     "width": 1,
+     "net": "clk"
+    },
+    {
+     "name": "rst_n",
+     "dir": "in",
+     "width": 1,
+     "net": "rst_n"
+    },
+    {
+     "name": "d",
+     "dir": "in",
+     "width": 4,
+     "net": "d"
+    },
+    {
+     "name": "q",
+     "dir": "out",
+     "width": 4,
+     "net": "q"
+    }
+   ],
+   "nets": [
+    {
+     "name": "clk",
+     "width": 1,
+     "clock": true
+    },
+    {
+     "name": "rst_n",
+     "width": 1,
+     "reset": true
+    },
+    {
+     "name": "d",
+     "width": 4
+    },
+    {
+     "name": "q",
+     "width": 4
+    }
+   ],
+   "cells": [
+    {
+     "id": "c1",
+     "name": "q_reg",
+     "type": "DFFR",
+     "width": 4,
+     "src": "vhdl_demo.vhd:16",
+     "pins": [
+      {
+       "name": "D",
+       "dir": "in",
+       "net": "d",
+       "width": 4
+      },
+      {
+       "name": "CK",
+       "dir": "in",
+       "net": "clk",
+       "width": 1
+      },
+      {
+       "name": "R",
+       "dir": "in",
+       "net": "rst_n",
+       "width": 1
+      },
+      {
+       "name": "Q",
+       "dir": "out",
+       "net": "q",
+       "width": 4
+      }
+     ],
+     "params": {
+      "reset_value": "{4{1'b0}}"
+     }
+    }
+   ]
+  }
+ ],
+ "stats": {
+  "views": 3,
+  "cells": 12,
+  "nets": 23
+ }
+}

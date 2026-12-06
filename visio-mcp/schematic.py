@@ -11,8 +11,9 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cellfunc
 from vsdx_writer import ConnSpec, Geom, Page, ShapeSpec
@@ -48,6 +49,11 @@ class Cell:
     outs: list[str]
     func: str = ""  # 논리 함수 (Liberty 문법) — 기호를 함수에서 그릴 때
     func_src: str = ""  # liberty | name | guess
+    width: int = 1  # 비트 폭 (버스 기호)
+    src: str = ""  # 소스 파일:줄
+    consts: dict[str, str] = field(default_factory=dict)  # 상수가 들어가는 핀 → 값 (작은 꼬리표로 그림)
+    params: dict = field(default_factory=dict)  # RTL 셀 정보 (op, cases, module …)
+    link: str = ""  # 하위 모듈 페이지 이름 (INST)
 
 
 @dataclass
@@ -57,6 +63,11 @@ class Netlist:
     outputs: list[str] = field(default_factory=list)
     cells: list[Cell] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    widths: dict[str, int] = field(default_factory=dict)  # 넷 → 비트 폭 (없으면 1)
+    port_label: dict[str, str] = field(default_factory=dict)  # 포트 넷 → 보이는 이름
+    offin: dict[str, list[str]] = field(default_factory=dict)  # 다른 페이지에서 오는 넷 → 그 페이지들
+    offout: dict[str, list[str]] = field(default_factory=dict)  # 다른 페이지로 가는 넷 → 그 페이지들
+    meta: dict = field(default_factory=dict)  # 설계·모듈·인스턴스·소스 파일
 
 
 def _base(cell_type: str) -> str:
@@ -173,15 +184,15 @@ def apply_liberty(nl: Netlist, lib_text: str) -> int:
         n += 1
         if info["seq"] in ("ff", "latch", "icg"):
             kind = {"ff": "dff", "latch": "latch", "icg": "icg"}[info["seq"]]
-            nl.cells[i] = Cell(c.name, kind, c.label, c.pins, outs or c.outs)
+            nl.cells[i] = replace(c, kind=kind, outs=outs or c.outs, func="", func_src="")
             continue
         funcs = {o: info["outs"][o] for o in outs if o in info["outs"]}
         named = _kind(c.label, list(c.pins))
         if named in ("tri", "delay", "muxn", "adder", "icg"):   # 전용 기호가 함수 나무보다 읽기 쉽다
-            nl.cells[i] = Cell(c.name, named, c.label, c.pins, outs or c.outs)
+            nl.cells[i] = replace(c, kind=named, outs=outs or c.outs, func="", func_src="")
             continue
         if not ins:
-            nl.cells[i] = Cell(c.name, "tie", c.label, c.pins, outs)
+            nl.cells[i] = replace(c, kind="tie", outs=outs, func="", func_src="")
             continue
         if len(funcs) == 1 and len(outs) == 1:
             f = next(iter(funcs.values()))
@@ -192,11 +203,11 @@ def apply_liberty(nl: Netlist, lib_text: str) -> int:
                 used = set()
             if {p.lower() for p in ins} - used:   # 함수에 안 나오는 입력(3상태 인에이블 등) → 상자
                 k = "box"
-            nl.cells[i] = Cell(c.name, k, c.label.upper() if k in ("box", "maj", "maji", "mux2i") else c.label, c.pins, outs, f, "liberty")
+            nl.cells[i] = replace(c, kind=k, label=c.label.upper() if k in ("box", "maj", "maji", "mux2i") else c.label, outs=outs, func=f, func_src="liberty")
         elif len(outs) == 2 and ADDER.match(_base(c.label)):
-            nl.cells[i] = Cell(c.name, "adder", c.label, c.pins, outs)
+            nl.cells[i] = replace(c, kind="adder", outs=outs, func="", func_src="")
         else:
-            nl.cells[i] = Cell(c.name, "box", c.label.upper(), c.pins, outs or c.outs)
+            nl.cells[i] = replace(c, kind="box", label=c.label.upper(), outs=outs or c.outs, func="", func_src="")
     return n
 
 
@@ -236,11 +247,41 @@ def _split_top(s: str) -> list[str]:
     return [x.strip() for x in out]
 
 
-def parse_verilog(text: str) -> Netlist:
-    src = re.sub(r"//[^\n]*", "", text)
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    m = re.search(r"\bmodule\s+(\w+)\s*(?:#\s*\((?:[^()]|\([^()]*\))*\)\s*)?(?:\((.*?)\))?\s*;(.*?)\bendmodule", src, re.S)
+MODULE_RX = re.compile(r"\bmodule\s+(\w+)\s*(?:#\s*\((?:[^()]|\([^()]*\))*\)\s*)?(?:\((.*?)\))?\s*;(.*?)\bendmodule", re.S)
+
+
+def strip_comments(text: str) -> str:
+    """// 와 /* */ 주석을 지운다 (한 번 훑기, 닫히지 않은 주석이 많아도 선형)."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        a, b = text.find("//", i), text.find("/*", i)
+        if a < 0 and b < 0:
+            out.append(text[i:])
+            break
+        if b < 0 or (0 <= a < b):
+            out.append(text[i:a])
+            nl = text.find("\n", a)
+            i = n if nl < 0 else nl
+        else:
+            out.append(text[i:b])
+            e = text.find("*/", b + 2)
+            i = n if e < 0 else e + 2
+    return "".join(out)
+
+
+def parse_verilog(text: str, top: str = "") -> Netlist:
+    src = strip_comments(text)
+    m = None
+    for head in re.finditer(r"\bmodule\s+(\w+)", src):   # 모듈 머리만 찾고, 고른 모듈 하나에만 정규식을 쓴다 (선형)
+        if top and head.group(1) != top:
+            continue
+        end = src.find("endmodule", head.end())
+        if end >= 0:
+            m = MODULE_RX.match(src[head.start():end + len("endmodule")])
+        break
     if not m:
+        if top:
+            raise ValueError(f"Verilog에서 모듈 '{top}'을(를) 찾지 못했습니다.")
         raise ValueError("Verilog에서 'module ... endmodule'을 찾지 못했습니다.")
     nl = Netlist(m.group(1))
     header, body = m.group(2) or "", m.group(3)
@@ -322,12 +363,12 @@ def parse_verilog(text: str) -> Netlist:
     return nl
 
 
-def parse(text: str) -> Netlist:
+def parse(text: str, top: str = "") -> Netlist:
     t = text.strip()
     if not t:
         raise ValueError("넷리스트가 비어 있습니다.")
     try:
-        return parse_json(t) if t.startswith("{") else parse_verilog(t)
+        return parse_json(t) if t.startswith("{") else parse_verilog(t, top)
     except json.JSONDecodeError as exc:
         raise ValueError(f"JSON 넷리스트를 읽지 못했습니다: {exc}")
 
@@ -407,13 +448,24 @@ def _label(x, y, text, align=1, size=6.5, w=0.5, h=0.16) -> ShapeSpec:
 
 def box_symbol(title: str, left: list[tuple[str, str]], right: list[tuple[str, str]],
                top: list[tuple[str, str]], bottom: list[tuple[str, str]], clock: set[str],
-               bubbles: set[str] = frozenset()):
+               bubbles: set[str] = frozenset(), title_top: bool = False):
     """핀 이름이 붙은 상자 (플립플롭·래치·일반 셀). 각 목록은 (핀 이름, 표시 이름).
     돌려주는 pins: 핀 이름 → 비율 좌표."""
     rows = max(len(left), len(right), 2)
-    w = max(1.0, 0.075 * max([len(t) for t in title.split("\n")] + [0]) + 0.6)
-    h = max(0.8, 0.24 * rows + 0.3)
-    body = ShapeSpec(x=w / 2, y=h / 2, w=w, h=h, text=title, font_pt=7, line_pt=1.25, valign=1)
+    title_w = max([text_w(t, 7) for t in title.split("\n")] + [0.0])
+    lw = max([text_w(sh, 6.5) + 0.14 for _, sh in left] + [0.0]) + (0.08 if clock & {p for p, _ in left} else 0.0)
+    rw = max([text_w(sh, 6.5) + 0.14 for _, sh in right] + [0.0])
+    n_title = title.count("\n") + 1 if title else 0
+    if title_top:
+        # 이름은 위쪽 띠, 핀 이름은 그 아래 줄들 → 폭 = max(이름, 왼쪽+오른쪽 핀 이름)
+        w = max(1.0, title_w + 0.3, lw + rw + 0.12 + 0.2)
+        band = 0.16 * n_title + 0.12
+        h = max(0.8, 0.24 * rows + 0.2 + band)
+    else:
+        w = max(1.0, title_w + 0.6, lw + rw + 0.12 + title_w + 0.2 if (left or right) else 0)
+        band = 0.0
+        h = max(0.8, 0.24 * rows + 0.3)
+    body = ShapeSpec(x=w / 2, y=h / 2, w=w, h=h, text=title, font_pt=7, line_pt=1.25, valign=0 if title_top else 1)
     g = Geom().poly([(0, 0), (1, 0), (1, 1), (0, 1)])
     body.geoms.append(g)
     group = ShapeSpec(w=w, h=h, fill=None, line=None, line_pt=None, children=[body])
@@ -424,6 +476,8 @@ def box_symbol(title: str, left: list[tuple[str, str]], right: list[tuple[str, s
         for i, (pin, shown) in enumerate(items):
             if side in ("L", "R"):
                 ry = 1 - (i + 1) / (n + 1)
+                if title_top:      # 위쪽 이름 띠 아래로만 핀을 둔다
+                    ry = (1 - band / h) * (1 - (i + 1) / (n + 1))
                 rx = 0.0 if side == "L" else 1.0
                 pins[pin] = (rx, ry)
                 lx = 0.06 + 0.25 if side == "L" else w - 0.06 - 0.25
@@ -436,7 +490,9 @@ def box_symbol(title: str, left: list[tuple[str, str]], right: list[tuple[str, s
                     g2 = Geom(fill=False).move(0, ry + tri / h).to(tri * 1.2 / w, ry).to(0, ry - tri / h)
                     body.geoms.append(g2)
                     lx += 0.08
-                group.children.append(_label(lx, ry * h, shown, 0 if side == "L" else 2, w=0.5))
+                lab_w = text_w(shown, 6.5) + 0.14          # 글자 폭만큼 (상자 폭은 위에서 양쪽 합으로 잡았다)
+                lx = lx - 0.25 + lab_w / 2 if side == "L" else lx + 0.25 - lab_w / 2
+                group.children.append(_label(lx, ry * h, shown, 0 if side == "L" else 2, w=lab_w))
             else:
                 rx = (i + 1) / (n + 1)
                 ry = 1.0 if side == "T" else 0.0
@@ -567,7 +623,7 @@ def tree_symbol(tree, outs: list[str], pin_map: dict[str, str]):
         lv[id(nd)] = 0 if nd.op == "var" else 1 + max(level(k) for k in nd.kids)
         return lv[id(nd)]
 
-    top = level(tree)
+    level(tree)
     colw = gw + 2 * BUBBLE + colgap
     pins: dict[str, tuple[float, float]] = {}
     kids_out: list[ShapeSpec] = []
@@ -674,6 +730,281 @@ def port_symbol(name: str, is_input: bool, dashed: bool = False):
 
 # ---------------------------------------------------------------- 배치 · 배선
 
+# ---------------------------------------------------------------- RTL 기호 (버스 단위)
+
+CLOCK_COLOR = "#1F5FBF"
+RESET_COLOR = "#B0302A"
+UNKNOWN_COLOR = "#D01010"       # 구동 없음·방향 모름 (그림 불완전)
+BBOX_COLOR = "#C06000"          # 정의 없는 모듈(블랙박스)
+CDC_COLOR = "#B000B0"           # 클록 도메인을 넘는 선
+DOMAIN_COLORS = ["#1F5FBF", "#0A8A3A", "#C07000", "#7A3FC0", "#008C9E", "#9E5A00", "#C0307A", "#4A6A00"]
+OFFPAGE_FILL = "#FFF4D6"
+INST_FILL = "#EAF2FB"
+BUS_PT = 2.25
+OP_SYMBOL = {"ADD": "+", "SUB": "-", "MUL": "×", "SHIFT": "<<", "CMP": "<", "EQ": "=="}
+REDUCE_KIND = {"&": "and", "|": "or", "^": "xor", "~&": "nand", "~|": "nor", "~^": "xnor", "^~": "xnor"}
+GATE_OF = {"AND": "and", "OR": "or", "XOR": "xor", "XNOR": "xnor", "NOT": "not", "BUF": "buf"}
+
+
+def short(text: str, n: int) -> str:
+    text = str(text)
+    return text if len(text) <= n else text[:max(1, n - 1)] + "…"
+
+
+def text_w(text: str, pt: float = 7) -> float:
+    """글자 폭 대략 (인치). 한글·전각은 두 배."""
+    units = sum(2 if ord(ch) > 0x2E80 else 1 for ch in str(text))
+    return units * pt * 0.55 / 72 + 0.08
+
+
+def bits_label(w: int) -> str:
+    return f"[{w - 1}:0]" if w > 1 else ""
+
+
+def reg_symbol(c: Cell):
+    """레지스터: D·E·RV 왼쪽, 클록 삼각형(하강 에지면 동그라미), 리셋 R 왼쪽 아래, Q 오른쪽. 폭은 [n-1:0]."""
+    order = {"D": 0, "E": 1, "RV": 2, "CK": 8, "R": 9, "G": 8}
+    ins = [p for p in c.pins if p not in c.outs]
+    left = sorted(ins, key=lambda p: (order.get(p, 5), ins.index(p)))
+    base = "LATCH" if c.kind == "rlatch" else "REG"
+    title = f"{base}\n{bits_label(c.width)}" if c.width > 1 else base
+    clock = {p for p in ins if p == "CK"}
+    bubbles = {p for p in clock if str(c.params.get("edge", "")).lower() == "neg"}
+    return box_symbol(title, [(p, p) for p in left], [(p, p) for p in c.outs], [], [], clock, bubbles)
+
+
+def _cut_prefix(items: list[str]) -> tuple[str, list[str]]:
+    """여러 글자에 공통인 앞부분(밑줄·점 경계까지)을 뗀다: ADDR_MGR_ACTIVE, ADDR_MGR_DESC → ('ADDR_MGR_', [ACTIVE, DESC])."""
+    if len(items) < 2:
+        return "", items
+    pre = items[0]
+    for t in items[1:]:
+        k = 0
+        while k < min(len(pre), len(t)) and pre[k] == t[k]:
+            k += 1
+        pre = pre[:k]
+    cut = max(pre.rfind("_"), pre.rfind("."), pre.rfind("::"))
+    if cut < 2:
+        return "", items
+    pre = pre[:cut + 1]
+    if any(len(t) <= len(pre) for t in items):
+        return "", items
+    return pre, [t[len(pre):] for t in items]
+
+
+def distinct_labels(items: list[str], n: int = 16) -> list[str]:
+    """MUX 입력(case 값) 글자를 서로 구별되게 줄인다. 이름들에 공통인 앞부분(ADDR_MGR_)은 '…'로 바꾸고, 그래도
+    n자보다 길면 자르되, 잘린 글자가 서로 같아지면 끝부분(서로 다른 쪽)을 남긴다. 원래 글자는 도형 데이터('경우')에."""
+    items = [str(x) for x in items]
+
+    def toks(t: str) -> list[str]:
+        return re.split(r"\s*,\s*", t) if "," in t and not t.startswith(("{", "(")) else [t]
+    names = sorted({x for t in items for x in toks(t) if re.match(r"^[A-Za-z_]", x) and x != "default"})
+    cnt: dict[str, int] = {}
+    for x in names:                      # 밑줄 경계 앞부분마다 몇 이름이 나누는지
+        for m in re.finditer(r"_", x):
+            if 3 <= m.end() < len(x):
+                cnt[x[:m.end()]] = cnt.get(x[:m.end()], 0) + 1
+    pre = max((k for k, v in cnt.items() if v >= 2), key=lambda k: (len(k) * cnt[k], len(k)), default="")
+    mark = "" if pre and cnt.get(pre, 0) == len(names) else "…"     # 모든 이름이 같은 앞부분이면 표시 없이 뗀다
+    full = []
+    for t in items:
+        parts = [(mark + x[len(pre):]) if pre and x.startswith(pre) and len(x) > len(pre) else x for x in toks(t)]
+        full.append(",".join(parts))
+    out = [t if len(t) <= n else t[:n - 1] + "…" for t in full]
+    if len(set(out)) < len(out):
+        out = [t if len(t) <= n else "…" + t[-(n - 1):] for t in full]
+    return out
+
+
+def rmux_symbol(c: Cell):
+    """n:1 MUX 사다리꼴: 넓은 쪽(왼쪽)에 입력, 좁아지는 아래 변에 선택 S, 오른쪽에 출력."""
+    sel = [p for p in c.pins if p not in c.outs and p.upper().startswith("S")]
+    data = [p for p in c.pins if p not in c.outs and p not in sel]
+    cases = c.params.get("cases") if isinstance(c.params.get("cases"), list) else []
+    full = []
+    for i, p in enumerate(data):
+        full.append(str(cases[i]) if i < len(cases) and cases[i] is not None else (p[1:] if re.fullmatch(r"D\d+", p) else p))
+    labels = distinct_labels(full, 16)
+    n = max(2, len(data))
+    h = max(0.62, 0.24 * n + 0.2)
+    lw = max([text_w(x, 6) for x in labels] + [0.2])
+    w = max(0.6, lw + 0.3)
+    slant = min(0.2, 0.3 / h)
+    body = ShapeSpec(x=w / 2, y=h / 2, w=w, h=h, line_pt=1.25)
+    body.geoms.append(Geom().poly([(0, 0), (1, slant), (1, 1 - slant), (0, 1)]))
+    kids = [body]
+    pins: dict[str, tuple[float, float]] = {}
+    for i, (p, lab) in enumerate(zip(data, labels)):
+        ry = 1 - (i + 1) / (len(data) + 1)
+        pins[p] = (0.0, ry)
+        kids.append(_label(0.05 + lw / 2, ry * h, lab, 0, size=6, w=lw))
+    if str(c.params.get("op", "")) == "index":
+        kids.append(_label(w * 0.62, h / 2, "[ ]", 1, size=7, w=0.3))
+    for k, p in enumerate(sel):
+        rx = min(0.85, 0.5 + 0.18 * k)
+        pins[p] = (rx, slant * rx)       # 아래 비스듬한 변 위
+    for o in c.outs:
+        pins[o] = (1.0, 0.5)
+    return ShapeSpec(w=w, h=h, fill=None, line=None, line_pt=None, children=kids), pins
+
+
+def op_symbol(c: Cell):
+    """산술·비교 연산 블록: 동그라미 안에 연산 기호 (+ – × < == …), 입력 A·B 왼쪽, 출력 오른쪽."""
+    op = str(c.params.get("op") or OP_SYMBOL.get(c.label, c.label))
+    if c.label in ("ADD", "SUB", "MUL") and op in ("+", "-"):
+        op = {"+": "+", "-": "–"}[op]
+    if op == "neg":
+        op = "–"
+    if op == "*":
+        op = "×"
+    ins = [p for p in c.pins if p not in c.outs]
+    d = 0.56 if len(op) <= 2 else 0.7
+    w, h = d, max(d, 0.22 * len(ins) + 0.12)
+    body = ShapeSpec(x=w / 2, y=h / 2, w=w, h=h, line_pt=1.25, text=op, font_pt=11 if len(op) <= 2 else 8, bold=True)
+    body.geoms.append(Geom().ellipse(0.5, 0.5, 0.5, 0.5))
+    kids = [body]
+    pins: dict[str, tuple[float, float]] = {}
+    stubs = Geom(fill=False)
+    for i, p in enumerate(ins):
+        ry = 1 - (i + 1) / (len(ins) + 1)
+        dy = ry - 0.5
+        ex = 0.5 - (max(0.0, 0.25 - dy * dy)) ** 0.5
+        pins[p] = (0.0, ry)
+        if ex > 0.01:
+            stubs.move(0, ry).to(ex, ry)
+    if stubs.rows:
+        kids.append(ShapeSpec(x=w / 2, y=h / 2, w=w, h=h, fill=None, line_pt=1.0, geoms=[stubs]))
+    for o in c.outs:
+        pins[o] = (1.0, 0.5)
+    return ShapeSpec(w=w, h=h, fill=None, line=None, line_pt=None, children=kids), pins
+
+
+def ripper_symbol(c: Cell):
+    """버스 리퍼 (CONCAT·SPLIT·자르기): 굵은 막대에 가지, 가지마다 비트 범위 글자."""
+    ins = [p for p in c.pins if p not in c.outs]
+    labels = c.params.get("labels", {}) if isinstance(c.params.get("labels"), dict) else {}
+    labels = {k: str(v).replace("$", "") for k, v in labels.items()}     # 도구가 만든 '$' 이름은 보이지 않게
+    # 글자 폭은 넉넉히(+10 %, 여백 0) 잡고, 입력 쪽 글자는 막대 왼쪽에 오른쪽 맞춤, 출력 쪽은 막대 오른쪽에 왼쪽 맞춤
+    # → 글자가 막대를 넘지 않는다 (Visio 기본 글자 여백 4pt 때문에 넘치던 것)
+    lw_ = lambda t: text_w(t, 5.5) * 1.1 + 0.04 if t else 0.0  # noqa: E731
+    lin = max([lw_(labels.get(p, "")) for p in ins] + [0.12]) if len(ins) > 1 else 0.12
+    lout = max([lw_(labels.get(p, "")) for p in c.outs] + [0.12]) if len(c.outs) > 1 or len(ins) == 1 else 0.12
+    n = max(len(ins), len(c.outs), 1)
+    h = max(0.4, 0.22 * n + 0.12)
+    bar_x, bar_w = lin + 0.04, 0.07
+    w = bar_x + bar_w + lout + 0.07
+    kids = [ShapeSpec(x=bar_x + bar_w / 2, y=h / 2, w=bar_w, h=h, fill="#000000", line="#000000", line_pt=0.5,
+                      geoms=[Geom().poly([(0, 0), (1, 0), (1, 1), (0, 1)])])]
+    segs = []
+    pins: dict[str, tuple[float, float]] = {}
+    for side, plist in (("L", ins), ("R", c.outs)):
+        for i, p in enumerate(plist):
+            ry = 1 - (i + 1) / (len(plist) + 1)
+            y = ry * h
+            if side == "L":
+                pins[p] = (0.0, ry)
+                segs.append([(0.0, y), (bar_x, y)])
+                if labels.get(p):
+                    lab = _label((lin - 0.02) / 2, y + 0.07, labels[p], 2, size=5.5, w=lin - 0.02, h=0.12)
+                    lab.text_margin = (0.0, 0.0)
+                    kids.append(lab)
+            else:
+                pins[p] = (1.0, ry)
+                segs.append([(bar_x + bar_w, y), (w, y)])
+                if labels.get(p):
+                    lab = _label(bar_x + bar_w + 0.03 + lout / 2, y + 0.07, labels[p], 0, size=5.5, w=lout, h=0.12)
+                    lab.text_margin = (0.0, 0.0)
+                    kids.append(lab)
+    kids += _wire_child(w, h, segs)
+    return ShapeSpec(w=w, h=h, fill=None, line=None, line_pt=None, children=kids), pins
+
+
+def tag_symbol(text: str, point_right: bool = True, color: str = "#000000", fill: str = "#FFFFFF",
+               dashed: bool = False, double: bool = False, size: float = 6):
+    """작은 꼬리표 (상수·클록/리셋 깃발·다른 페이지 연결): 한쪽이 뾰족한 오각형."""
+    pad = 0.12 * (2 if double else 1)            # 뾰족한 끝(겹이면 두 겹) 만큼 더 넓혀 글자를 가리지 않게
+    w = max(0.32, text_w(text, size) + 0.16 + pad)
+    h = 0.2 if size <= 6.5 else 0.26
+    s = ShapeSpec(w=w, h=h, text=text, font_pt=size, line=color, text_color=color, fill=fill, line_pt=0.9, dash=dashed)
+    tip = min(0.12 / w, 0.3)
+    s.text_margin = (0.04, pad + 0.02) if point_right else (pad + 0.02, 0.04)   # (왼쪽, 오른쪽) 글자 여백
+    if point_right:
+        s.geoms.append(Geom().poly([(0, 0), (1 - tip, 0), (1, 0.5), (1 - tip, 1), (0, 1)]))
+        if double:
+            s.geoms.append(Geom(fill=False).move(1 - 2 * tip, 0).to(1 - tip, 0.5).to(1 - 2 * tip, 1))
+        pin = (1.0, 0.5)
+    else:
+        s.geoms.append(Geom().poly([(tip, 0), (1, 0), (1, 1), (tip, 1), (0, 0.5)]))
+        if double:
+            s.geoms.append(Geom(fill=False).move(2 * tip, 0).to(tip, 0.5).to(2 * tip, 1))
+        pin = (0.0, 0.5)
+    s.pins = [pin]
+    return s, pin
+
+
+def const_text(value, width: int = 1) -> str:
+    """상수 꼬리표 글자: rtlna 값('0, 8'hFF, 1'b1 …)을 그대로, 비어 있으면 폭과 함께 '?'."""
+    v = str(value or "").strip()
+    if not v:
+        return f"{width}'h?" if width > 1 else "?"
+    return v
+
+
+def inst_symbol(c: Cell):
+    """하위 모듈 인스턴스: 모듈·인스턴스 이름은 상자 위쪽 띠에, 입력(·양방향) 왼쪽, 출력 오른쪽 핀 이름. 상자 폭은
+    양쪽 핀 이름 폭 + 가운데 여백, 이름 띠 폭 중 큰 값 → 글자가 서로 겹치지 않는다. 겹테두리."""
+    ins = [p for p in c.pins if p not in c.outs]
+    title = f"{short(c.params.get('module', c.label), 40)}\n{short(c.name, 40)}"
+    spec, pts = box_symbol(title, [(p, short(p, 32)) for p in ins], [(p, short(p, 32)) for p in c.outs], [], [], set(),
+                           title_top=True)
+    body = spec.children[0]
+    body.fill = INST_FILL
+    body.geoms.append(Geom(fill=False).poly([(0.03, 0.03), (0.97, 0.03), (0.97, 0.97), (0.03, 0.97)]))
+    return spec, pts
+
+
+def bbox_symbol(c: Cell):
+    """정의를 찾지 못한 모듈(블랙박스): 주황 점선 상자, 제목 '? 모듈', 추측한 핀은 이름 뒤에 '?'."""
+    ins = [p for p in c.pins if p not in c.outs]
+    guessed = set(c.params.get("guessed", []))
+    show = lambda p: short(p, 30) + (" ?" if p in guessed else "")  # noqa: E731
+    title = f"? {short(c.params.get('module', c.label), 36)}\n(정의 없음)"
+    spec, pts = box_symbol(title, [(p, show(p)) for p in ins], [(p, show(p)) for p in c.outs], [], [], set(),
+                           title_top=True)
+    body = spec.children[0]
+    body.fill, body.line, body.dash, body.text_color = "#FFF3E6", BBOX_COLOR, True, BBOX_COLOR
+    return spec, pts
+
+
+def _rtl_node_spec(c: Cell):
+    """RTL 셀 종류 → (도형, 핀 좌표). 해당 없으면 None."""
+    ins = [p for p in c.pins if p not in c.outs]
+    if c.kind in ("reg", "rlatch"):
+        return reg_symbol(c)
+    if c.kind == "rmux":
+        return rmux_symbol(c)
+    if c.kind == "op":
+        return op_symbol(c)
+    if c.kind == "ripper":
+        return ripper_symbol(c)
+    if c.kind == "inst":
+        return inst_symbol(c)
+    if c.kind == "const":
+        lit = const_text(c.params.get("value", ""), c.width)
+        spec, pin = tag_symbol(short(lit, 16), True, "#444444", "#F4F4F4", size=6)
+        return spec, {o: pin for o in c.outs}
+    if c.kind == "bbox":
+        return bbox_symbol(c)
+    if c.kind == "logic":
+        op = str(c.params.get("op", "")) or "LOGIC"
+        name = {"function": f"{c.params.get('function', 'f')}()", "inside": "inside", "expression": "식",
+                "index_write": "[S] ← D", "loop_index": "루프 인덱스", "bitmap": f"⇄ {c.params.get('function', '비트 재배열')}"}.get(op, op)
+        title = short(name, 18) + (f"\n{bits_label(c.width)}" if c.width > 1 else "")
+        return box_symbol(title, [(p, p) for p in ins], [(p, p) for p in c.outs], [], [], set())
+    return None
+
+
 @dataclass
 class Node:
     key: str
@@ -690,9 +1021,18 @@ class Node:
         return self.x + (rx - 0.5) * self.spec.w, self.y + (ry - 0.5) * self.spec.h
 
 
+RTL_KINDS = ("reg", "rlatch", "rmux", "op", "ripper", "inst", "const", "logic", "bbox")
+
+
 def _cell_node(c: Cell) -> Node:
     ins = [p for p in c.pins if p not in c.outs]
-    if c.kind in PRIMS:
+    if c.kind == "const":
+        spec, pts = _rtl_node_spec(c)          # 꼬리표 글자 = 상숫값 (이름은 도형 데이터에)
+    elif c.kind in RTL_KINDS:
+        spec, pts = _rtl_node_spec(c)
+        # 도구가 만든 '$' 이름은 보이는 글자에서 뺀다 (원래 이름은 도형 데이터에 남는다)
+        spec.text, spec.text_below, spec.font_pt = c.name.replace("$", ""), True, 7
+    elif c.kind in PRIMS:
         spec, in_pts, out_pt = gate_symbol(c.kind, len(ins))
         pts = dict(zip(ins, in_pts))
         for o in c.outs:
@@ -761,9 +1101,31 @@ def _cell_node(c: Cell) -> Node:
     else:
         spec, pts = box_symbol(c.label, [(p, p) for p in ins], [(p, p) for p in c.outs], [], [], set())
         spec.text, spec.text_below, spec.font_pt = c.name, True, 7
+    def shown(p):
+        return f"{p}={c.consts[p]}" if p in c.consts else f"{p}={c.pins[p]}"
     spec.data = [("셀", c.label), ("이름", c.name),
-                 ("핀", ", ".join(f"{p}={n}" for p, n in c.pins.items() if p not in c.outs) + " → " +
-                  ", ".join(f"{p}={c.pins[p]}" for p in c.outs))]
+                 ("핀", ", ".join(shown(p) for p in c.pins if p not in c.outs) + " → " +
+                  ", ".join(shown(p) for p in c.outs))]
+    if c.width > 1:
+        spec.data.append(("폭", str(c.width)))
+    if c.src:
+        spec.data.append(("소스", c.src))
+    if c.kind == "const":
+        spec.data.append(("값", const_text(c.params.get("value", ""), c.width)))
+    if c.kind == "bbox":
+        spec.data.append(("블랙박스", "정의 없음 — 핀 방향 추측: " + ", ".join(
+            f"{p}={'출력' if p in c.outs else '입력'}" for p in c.params.get("guessed", [])) if c.params.get("guessed")
+            else "정의 없음"))
+    if c.params.get("folded"):
+        spec.data.append(("비트 셀 합침", str(c.params.get("folded"))))
+    if c.kind == "rmux" and isinstance(c.params.get("cases"), list) and c.params["cases"]:
+        data_pins = [p for p in c.pins if p not in c.outs and not p.upper().startswith("S")]
+        spec.data.append(("경우", short(" | ".join(f"{p}: {v}" for p, v in zip(data_pins, c.params["cases"])), 400)))
+    for k in ("op", "module", "reset_value", "edge", "function", "cell", "map"):
+        if c.params.get(k) not in (None, "", [], {}):
+            spec.data.append((k, short(str(c.params[k]), 120)))
+    if c.link:
+        spec.links = [(f"하위 모듈 {c.params.get('module', '')} 보기", c.link)]
     order = list(pts)
     spec.pins = [pts[p] for p in order]
     return Node(c.name, "cell", spec, {p: (i, *pts[p]) for i, p in enumerate(order)}, c.label)
@@ -821,15 +1183,153 @@ def _recolor(spec: ShapeSpec, color: str, tint: str | None = None, width: float 
         _recolor(ch, color, tint, width)
 
 
+CLOCK_ROLES = ("CLK",)
+RESET_ROLES = ("R", "S")
+BAND_H = 1.45        # 아래 띠: 범례 + 제목 칸
+HEADER_H = 0.55      # 위 띠: 페이지 제목·링크
+
+
+def _pin_role(c: Cell, pin: str) -> str:
+    """순차 셀의 클록·리셋 핀이면 'clock'/'reset' (깃발로 그릴 후보)."""
+    if c.kind in ("reg", "rlatch"):
+        if pin in ("CK", "G"):
+            return "clock"
+        if pin == "R":
+            return "reset"
+        return ""
+    if c.kind in ("dff", "latch"):
+        role = FLOP_ROLE.get(pin.lower(), "")
+        if role in ("CLK", "EN") and (c.kind == "dff" or role == "EN"):
+            return "clock"
+        if role in ("R", "S"):
+            return "reset"
+        return ""
+    if c.kind == "icg" and ICG_CLK.match(pin):
+        return "clock"
+    return ""
+
+
+LABEL_W = 1.5     # 셀 이름표 한 줄 최대 폭 (넘으면 두 줄)
+
+
+def wrap_name(text: str, width: float) -> str:
+    """긴 셀 이름을 '/' '_' '.' 자리에서 두 줄로 (그래도 길면 줄임). 열이 이름 때문에 넓어지지 않게."""
+    if text_w(text, 7) <= width:
+        return text
+    per = max(8, int((width - 0.08) / (7 * 0.55 / 72)))
+    cut = max((text.rfind(ch, 0, per) for ch in "/_.["), default=-1)
+    if cut < per // 3:
+        cut = per - 1
+    first, rest = text[:cut + 1], text[cut + 1:]
+    return first + "\n" + short(rest, per)
+
+
+def _reorder_rippers(nl: Netlist, nodes: dict) -> bool:
+    """시험 배치의 높이로 리퍼 가지 순서를 정한다 (위로 가는 선이 위쪽 가지로) → 리퍼 앞뒤 교차가 준다."""
+    ys: dict[str, list[float]] = {}
+    for key, nd in nodes.items():
+        c = None
+        if key.startswith("cell:"):
+            c = next((x for x in nl.cells if x.name == key[5:].split("#")[0]), None)
+        if c is not None:
+            for p, n in c.pins.items():
+                if n and p in nd.pins:
+                    ys.setdefault(n, []).append(nd.pin_xy(p)[1])
+        elif ":" in key:
+            n = key.split(":", 1)[1]
+            ys.setdefault(n, []).append(nd.y)
+    changed = False
+    for c in nl.cells:
+        if c.kind != "ripper":
+            continue
+        ins = [p for p in c.pins if p not in c.outs]
+        side = c.outs if len(c.outs) > 1 else ins if len(ins) > 1 else []
+        if len(side) < 2:
+            continue
+
+        def far_y(p):
+            n = c.pins[p]
+            vals = [y for y in ys.get(n, [])]
+            mine = nodes.get(f"cell:{c.name}")
+            if mine is not None and p in mine.pins:
+                own = mine.pin_xy(p)[1]
+                vals = [y for y in vals if abs(y - own) > 1e-6] or vals
+            return -(sum(vals) / len(vals)) if vals else 0.0
+        order = sorted(side, key=far_y)
+        if order != side:
+            others = [p for p in c.pins if p not in side]
+            c.pins = {p: c.pins[p] for p in (others + order if side is c.outs else order + others)}
+            if side is c.outs:
+                c.outs = order
+            changed = True
+    return changed
+
+
 def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False,
-               highlight: dict | None = None) -> tuple[Page, dict]:
+               highlight: dict | None = None, route_clocks: bool = True,
+               budget=None, links: dict | None = None, probe: bool = True) -> tuple[Page, dict]:
+    """넷리스트 한 장 → Visio 페이지 하나. links: {'page_no': {페이지 이름: 번호}, 'driver_page': {넷: 페이지}}."""
+    from layout import Budget, LEdge, LNode, finish, layout
+    budget = budget or Budget(60.0)
+    links = links or {}
+    if probe and any(c.kind == "ripper" for c in nl.cells):
+        _, pinfo = build_page(nl, page_name, label_nets, None, route_clocks, budget, links, probe=False)
+        _reorder_rippers(nl, pinfo["nodes"])
     warnings = list(nl.warnings)
     nodes: dict[str, Node] = {}
-    for name in nl.inputs:
-        spec, pin = port_symbol(name, True)
-        spec.data = [("포트", "입력"), ("이름", name)]
+    cell_of: dict[str, Cell] = {}
+
+    display = links.get("display", {})
+
+    def _disp(net: str) -> str:
+        import rtlview
+        return rtlview.display_of(net, display)
+    clock_colors = links.get("clock_colors", {})
+    cdc = links.get("cdc", {})
+
+    def add_port(key, name, is_input, dashed=False, data=None, unknown=False):
+        label = nl.port_label.get(key, _disp(name))
+        if unknown:
+            label = "? " + label
+        spec, pin = port_symbol(label, is_input, dashed)
+        if unknown:   # 구동 없음: 빨간 점선 + "?" (그림이 불완전하다는 표시)
+            spec.line, spec.text_color = UNKNOWN_COLOR, UNKNOWN_COLOR
+        spec.data = data or [("포트", "입력" if is_input else "출력"), ("이름", label)]
+        if nl.widths.get(name, 1) > 1:
+            spec.data.append(("폭", str(nl.widths[name])))
+        spec.data.append(("넷", name))
         spec.pins = [pin]
-        nodes[f"in:{name}"] = Node(f"in:{name}", "in", spec, {"OUT": (0, *pin)}, name)
+        nodes[key] = Node(key, "in" if is_input else "out", spec, {("OUT" if is_input else "IN"): (0, *pin)}, name)
+
+    def add_off(key, net, pages, incoming):
+        # 꼬리표 이름: 문서 전체에서 넷마다 하나, 서로 다르게 (drawing.Namer). 없으면 표시 이름.
+        shown = links["tag_name"](net) if callable(links.get("tag_name")) else short(_disp(net), 28)
+        arrow = "◀" if incoming else "▶"
+        if pages and str(pages[0]).startswith("§"):
+            # 페이지 번호는 문서를 다 나눈 뒤에 정해진다: 자리 표시(§…§)를 두고 나중에 바꾼다. 폭은 가장 긴 경우로.
+            tok = str(pages[0])[1:-1]
+            spec, pin = tag_symbol(f"{shown} {arrow} p000, p000–p000 …", bool(incoming), "#7A5200", OFFPAGE_FILL,
+                                   double=True, size=6.5)
+            spec.text = f"{shown} {arrow} §p{tok}§"
+            spec.data = [("다른 페이지", "들어옴" if incoming else "나감"), ("넷", net), ("페이지", f"§a{tok}§")]
+            spec.links = [(f"{shown} 페이지로 가기", f"§n{tok}§")]
+        elif not pages:      # 부분 그림(스큐 경로 등): 이 문서에 그리지 않은 쪽
+            spec, pin = tag_symbol(f"{shown} {arrow} 범위 밖", bool(incoming), "#7A5200", OFFPAGE_FILL, double=True,
+                                   size=6.5)
+            spec.data = [("다른 페이지", "범위 밖 (그리지 않음)"), ("넷", net)]
+        else:
+            tgt = ", ".join(f"p{links.get('page_no', {}).get(p, '?')}" for p in pages[:3]) + (" …" if len(pages) > 3 else "")
+            spec, pin = tag_symbol(f"{shown} {arrow} {tgt}", bool(incoming), "#7A5200", OFFPAGE_FILL, double=True, size=6.5)
+            spec.data = [("다른 페이지", "들어옴" if incoming else "나감"), ("넷", net), ("페이지", ", ".join(pages))]
+            spec.links = [(f"{p} 로 가기", p) for p in pages[:8]]
+        if net != shown:
+            spec.data.append(("표시 이름", shown))
+        nodes[key] = Node(key, "in" if incoming else "out", spec, {("OUT" if incoming else "IN"): (0, *pin)}, net)
+
+    for name in nl.inputs:
+        add_port(f"in:{name}", name, True)
+    for net, pages in nl.offin.items():
+        add_off(f"oi:{net}", net, pages, True)
     for c in nl.cells:
         key = f"cell:{c.name}"
         if key in nodes:
@@ -837,361 +1337,224 @@ def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False,
             key += f"#{len(nodes)}"
         nodes[key] = _cell_node(c)
         nodes[key].key = key
+        cell_of[key] = c
     for name in nl.outputs:
-        spec, pin = port_symbol(name, False)
-        spec.data = [("포트", "출력"), ("이름", name)]
-        spec.pins = [pin]
-        nodes[f"out:{name}"] = Node(f"out:{name}", "out", spec, {"IN": (0, *pin)}, name)
+        add_port(f"out:{name}", name, False)
+    for net, pages in nl.offout.items():
+        add_off(f"oo:{net}", net, pages, False)
 
     drivers: dict[str, list[tuple[str, str]]] = {}
     loads: dict[str, list[tuple[str, str]]] = {}
     for name in nl.inputs:
         drivers.setdefault(name, []).append((f"in:{name}", "OUT"))
+    for net in nl.offin:
+        drivers.setdefault(net, []).append((f"oi:{net}", "OUT"))
     for name in nl.outputs:
         loads.setdefault(name, []).append((f"out:{name}", "IN"))
-    for key, nd in nodes.items():
-        if nd.kind != "cell":
-            continue
-        c = next(c for c in nl.cells if c.name == nd.key.split(":", 1)[1].split("#")[0])
+    for net in nl.offout:
+        loads.setdefault(net, []).append((f"oo:{net}", "IN"))
+    for key, c in cell_of.items():
         for p, net in c.pins.items():
+            if p in c.consts or not net:
+                continue
             (drivers if p in c.outs else loads).setdefault(net, []).append((key, p))
-    # 구동하는 곳이 없는 넷은 점선 입력 포트로 보여준다 (상수 1'b0 등 포함)
+    undriven: list[str] = []
+    multi_drv: list[str] = []
+    undriven_out_pre: list[str] = []
+    boundary: list[str] = []
+    boundary_pins: dict[tuple[str, str], str] = {}       # (셀, 핀) → 경계에서 잘린 넷 (핀 옆 꼬리표)
+    cut = bool(links.get("cut"))
     for net in list(loads):
         if net not in drivers:
-            spec, pin = port_symbol(net, True, dashed=True)
-            spec.data = [("포트", "구동 없음" if "'" not in net else "상수"), ("이름", net)]
-            spec.pins = [pin]
-            nodes[f"in:{net}"] = Node(f"in:{net}", "in", spec, {"OUT": (0, *pin)}, net)
+            const = "'" in net
+            if cut and not const:     # cone·depth·스큐 부분 그림: 경계에서 잘린 넷 (다른 곳에서 구동) → 회색 점선
+                if len(loads[net]) <= 4 and all(k.startswith("cell:") for k, _ in loads[net]):
+                    # 쓰는 핀 옆 작은 회색 점선 꼬리표 (왼쪽 열에 포트를 길게 쌓지 않는다 → 페이지가 작다)
+                    for lk, lp in loads[net]:
+                        boundary_pins[(lk, lp)] = net
+                    loads[net] = []
+                else:
+                    add_port(f"in:{net}", net, True, dashed=True,
+                             data=[("포트", "범위 밖 (cone·depth 경계에서 잘림)"), ("이름", net)])
+                    drivers[net] = [(f"in:{net}", "OUT")]
+                boundary.append(net)
+                continue
+            add_port(f"in:{net}", net, True, dashed=True, unknown=not const,
+                     data=[("포트", "상수" if const else "구동 없음 (그림 불완전)"), ("이름", net)])
             drivers[net] = [(f"in:{net}", "OUT")]
-            if "'" not in net:
-                warnings.append(f"넷 '{net}' 을(를) 구동하는 곳이 없어 점선 입력으로 그렸습니다")
+            if not const and net in nl.outputs:
+                undriven_out_pre.append(net)
+                warnings.append(f"출력 '{net}' 을(를) 구동하는 곳을 입력에서 찾지 못했습니다 — 빨간 '?' 점선으로 그렸습니다 "
+                                "(그림이 불완전함)")
+            elif not const:
+                undriven.append(net)
+                warnings.append(f"넷 '{_disp(net)}' 을(를) 구동하는 곳을 입력에서 찾지 못했습니다 — 빨간 '?' 점선 "
+                                "입력으로 그렸습니다 (그림이 불완전함)")
     for net, ds in drivers.items():
         if len(ds) > 1:
+            multi_drv.append(net)
             warnings.append(f"넷 '{net}' 의 구동이 {len(ds)}곳입니다 ({', '.join(d[0].split(':', 1)[1] for d in ds)}) — 첫 번째만 그렸습니다")
-    for name in nl.outputs:
-        if name not in drivers:
-            warnings.append(f"출력 '{name}' 을(를) 구동하는 곳이 없습니다")
+    # rtlna 1.3.0: 한 넷에 구동이 둘 이상이면 두 번째부터 '<넷>$drvN'으로 옮겨 온다 → 빨간 '? 넷 (구동 N)' 출력으로 보인다
+    for net in [n for n in drivers if "$drv" in n and n not in loads]:
+        add_port(f"out:{net}", net, False, dashed=True, unknown=True,
+                 data=[("포트", "같은 넷의 다른 구동 (입력 오류일 수 있음)"), ("이름", net)])
+        loads[net] = [(f"out:{net}", "IN")]
+        multi_drv.append(net)
+        warnings.append(f"넷 '{net.split('$drv')[0]}' 을(를) 구동하는 곳이 둘 이상입니다 — 다른 구동을 빨간 '?' 출력으로 그렸습니다")
+    undriven_out = undriven_out_pre + [name for name in nl.outputs if name not in drivers]
+    for name in undriven_out:
+        if name not in undriven_out_pre:
+            warnings.append(f"출력 '{name}' 을(를) 구동하는 곳을 입력에서 찾지 못했습니다 (그림이 불완전함)")
+        nd = nodes.get(f"out:{name}")
+        if nd is not None:
+            nd.spec.line, nd.spec.text_color, nd.spec.dash = UNKNOWN_COLOR, UNKNOWN_COLOR, True
+            nd.spec.text = "? " + nd.spec.text
 
-    # 그래프 · 되먹임 끊기 · 단계(level)
-    succ: dict[str, list[str]] = {k: [] for k in nodes}
-    pred: dict[str, list[str]] = {k: [] for k in nodes}
-    for net, ls in loads.items():
-        if net not in drivers:
-            continue
-        d = drivers[net][0][0]
-        for l, _ in ls:
-            if l not in succ[d]:
-                succ[d].append(l)
-                pred[l].append(d)
-    back: set[tuple[str, str]] = set()
-    state: dict[str, int] = {}
-    roots = [k for k in nodes if nodes[k].kind == "in"] + [k for k in nodes if nodes[k].kind != "in"]
-    for r in roots:
-        if r in state:
-            continue
-        stack = [(r, iter(succ[r]))]
-        state[r] = 1
-        while stack:
-            v, it = stack[-1]
-            nxt = next(it, None)
-            if nxt is None:
-                state[v] = 2
-                stack.pop()
-            elif state.get(nxt) == 1:
-                back.add((v, nxt))
-            elif nxt not in state:
-                state[nxt] = 1
-                stack.append((nxt, iter(succ[nxt])))
-    level = {k: 0 for k in nodes}
-    indeg = {k: sum(1 for p in pred[k] if (p, k) not in back) for k in nodes}
-    queue = [k for k in nodes if indeg[k] == 0]
-    while queue:
-        v = queue.pop(0)
-        for s in succ[v]:
-            if (v, s) in back:
-                continue
-            level[s] = max(level[s], level[v] + 1)
-            indeg[s] -= 1
-            if indeg[s] == 0:
-                queue.append(s)
-    for k, nd in nodes.items():
-        if nd.kind == "cell":
-            level[k] = max(1, level[k])
-    last = max([level[k] for k in nodes if nodes[k].kind == "cell"] + [0]) + 1
-    for k, nd in nodes.items():
-        if nd.kind == "in":
-            level[k] = 0
-        elif nd.kind == "out":
-            level[k] = last
-        nd.level = level[k]
-    cols: list[list[str]] = [[] for _ in range(last + 1)]
-    for k in nodes:
-        cols[nodes[k].level].append(k)
-
-    # 세로 순서 (무게중심법) → 세로 위치
-    GAP = 0.32
-    pos = {k: i for col in cols for i, k in enumerate(col)}
-
-    def bary(k, nbrs):
-        ps = [pos[n] / max(1, len(cols[nodes[n].level])) for n in nbrs if n in pos]
-        return sum(ps) / len(ps) if ps else pos[k] / max(1, len(cols[nodes[k].level]))
-    for _ in range(4):
-        for col in cols[1:]:
-            col.sort(key=lambda k: bary(k, pred[k]))
-            for i, k in enumerate(col):
-                pos[k] = i
-        for col in reversed(cols[:-1]):
-            col.sort(key=lambda k: bary(k, succ[k]))
-            for i, k in enumerate(col):
-                pos[k] = i
-
-    def stack(col, desired):
-        prev = None
-        for k in col:
-            nd = nodes[k]
-            y = desired[k]
-            if prev is not None:
-                y = min(y, prev.y - prev.spec.h / 2 - GAP - nd.spec.h / 2)
-            nd.y = y
-            prev = nd
-        if col:
-            shift = sum(desired[k] - nodes[k].y for k in col) / len(col)
-            # 위로 올릴 때도 순서·간격은 유지된다 (모두 같은 만큼 이동)
-            for k in col:
-                nodes[k].y += shift
-
-    def pin_y_of(net_driver_key, load_key):
-        nd = nodes[net_driver_key]
+    # 클록·리셋: 레지스터 핀 쪽은 이름 깃발로 (선을 페이지 끝까지 끌고 다니지 않는다)
+    flags_in: dict[tuple[str, str], tuple[str, str]] = {}    # (셀, 핀) → (넷, 종류)
+    flags_out: dict[tuple[str, str], tuple[str, str]] = {}
+    clocks = set(nl.meta.get("clocks", ())) if isinstance(nl.meta, dict) else set()
+    resets = set(nl.meta.get("resets", ())) if isinstance(nl.meta, dict) else set()
+    if not route_clocks:
         for net, ls in loads.items():
-            if any(l == load_key for l, _ in ls) and drivers.get(net, [(None,)])[0][0] == net_driver_key:
-                return nd.pin_xy(drivers[net][0][1])[1]
-        return nd.y
+            keep = []
+            for lk, lp in ls:
+                c = cell_of.get(lk)
+                role = _pin_role(c, lp) if c else ""
+                if not role and c is not None and c.kind == "inst":   # 하위 모듈의 클록·리셋 포트
+                    role = "clock" if net in clocks else "reset" if net in resets else ""
+                if role:
+                    flags_in[(lk, lp)] = (net, role)
+                else:
+                    keep.append((lk, lp))
+            if len(keep) != len(ls):
+                d = drivers.get(net, [(None, None)])[0]
+                role = next(r for (k, p), (n2, r) in flags_in.items() if n2 == net)
+                if d[0] and (d[0].startswith("cell:") or not keep):
+                    flags_out[d] = (net, role)
+                loads[net] = keep
 
-    stack(cols[0], {k: -i * (nodes[k].spec.h + GAP) for i, k in enumerate(cols[0])})
-    for _ in range(3):
-        for col in cols[1:]:
-            desired = {}
-            for k in col:
-                ps = [n for n in pred[k] if (n, k) not in back]
-                desired[k] = sum(pin_y_of(n, k) for n in ps) / len(ps) if ps else nodes[k].y
-            stack(col, desired)
-        desired = {}
-        for k in cols[0]:
-            ss = succ[k]
-            if ss:
-                ys = []
-                for s in ss:
-                    for p, (i, rx, ry) in nodes[s].pins.items():
-                        net = next((n for n, ls in loads.items() if (s, p) in ls), None)
-                        if net and drivers.get(net, [(None,)])[0][0] == k:
-                            ys.append(nodes[s].pin_xy(p)[1])
-                desired[k] = sum(ys) / len(ys) if ys else nodes[k].y
-            else:
-                desired[k] = nodes[k].y
-        stack(cols[0], desired)
+    for (lk, lp), net in boundary_pins.items():
+        flags_in[(lk, lp)] = (net, "boundary")
 
-    # 이웃 열에서 다른 넷의 출력 핀과 입력 핀이 같은 높이면 두 선이 한 줄로 이어져 보인다 → 조금 내린다
-    net_of = {}
+    # 배치 노드
+    lnodes: dict[str, LNode] = {}
+    for key, nd in nodes.items():
+        spec = nd.spec
+        pins = {p: (rx, ry) for p, (_, rx, ry) in nd.pins.items()}
+        c = cell_of.get(key)
+        ln = LNode(key, nd.kind, spec.w, spec.h, pins, seq=bool(c and c.kind in ("reg", "rlatch", "dff", "latch")),
+                   alap=bool(c and c.kind in ("const", "tie")))
+        bottoms = [p for p in pins if ln.side(p) == "B"]
+        tops = [p for p in pins if ln.side(p) == "T"]
+        label_h = 0.0
+        if spec.text and spec.text_below:
+            spec.text = wrap_name(spec.text, max(spec.w, LABEL_W))
+            spec.text_w = max(spec.w, max(text_w(x, 7) for x in spec.text.split("\n")))
+            ln.lw = spec.text_w
+            label_h = 0.26 + 0.12 * spec.text.count("\n")
+        if bottoms and spec.text_below:
+            spec.text_below, spec.text_above = False, True
+        bot_need = 0.0
+        top_need = 0.0
+        if bottoms:
+            extra = 0.42 if any((key, p) in flags_in or (c and p in c.consts) for p in bottoms) else 0.0
+            bot_need = max(extra, 0.18 + 0.1 * (len(bottoms) - 1) + 0.06)
+        if tops:
+            extra = 0.42 if any((key, p) in flags_in or (c and p in c.consts) for p in tops) else 0.0
+            top_need = max(extra, 0.18 + 0.1 * (len(tops) - 1) + 0.06)
+        if spec.text_above:
+            top_need += label_h
+        elif spec.text_below:
+            bot_need += label_h
+        ln.top, ln.bot = top_need, bot_need
+        lnodes[key] = ln
+    ledges: list[LEdge] = []
     for net, ls in loads.items():
-        for l, p in ls:
-            net_of[(l, p)] = net
-    for net, ds in drivers.items():
-        for d, p in ds:
-            net_of[(d, p)] = net
-    for _ in range(6):
-        moved = False
-        for k in range(1, len(cols)):
-            outs_prev = [(nodes[d].pin_xy(p)[1], net_of.get((d, p))) for d in cols[k - 1]
-                         for p in nodes[d].pins if (d, p) in net_of and drivers.get(net_of[(d, p)], [(None,)])[0][0] == d]
-            for key in cols[k]:
-                nd = nodes[key]
-                for p in nd.pins:
-                    net = net_of.get((key, p))
-                    if net is None or drivers.get(net, [(None,)])[0][0] == key:
-                        continue
-                    y = nd.pin_xy(p)[1]
-                    if any(abs(y - y2) < 0.06 and n2 != net for y2, n2 in outs_prev):
-                        nd.y -= 0.12
-                        moved = True
-                        break
-            if moved:
-                stack(cols[k], {key: nodes[key].y for key in cols[k]})
-        if not moved:
-            break
-
-    # 배선 계획 (x는 아직 모름: 통로 번호와 트랙으로)
-    def side_pin(nd, pin):
-        _, rx, ry = nd.pins[pin]
-        return 0.05 < rx < 0.95
-
-    def approach_y(nd, pin):
-        """입력 핀에 가로로 다가갈 높이. 위·아래 핀은 도형 바깥에서 세로로 들어온다."""
-        y = nd.pin_xy(pin)[1]
-        if side_pin(nd, pin):
-            return nd.y - nd.spec.h / 2 - 0.2 if nd.pins[pin][2] < 0.5 else nd.y + nd.spec.h / 2 + 0.2
-        return y
-
-    colw = [max(nodes[k].spec.w for k in col) if col else 0.5 for col in cols]
-
-    def blocked(y, c):
-        return any(abs(y - nodes[k].y) < nodes[k].spec.h / 2 + 0.1 for k in cols[c])
-
-    tops = max(nodes[k].y + nodes[k].spec.h / 2 for k in nodes)
-    bottoms = min(nodes[k].y - nodes[k].spec.h / 2 for k in nodes)
-    plans = []  # (net, driver key, driver pin, load key, load pin, waypoints)
-    vertical: dict[int, list[tuple[str, float, float]]] = {}
-    lane_top = lane_bot = 0
-    used_h: list[float] = []  # 우회 가로선(갭·되먹임 통로)이 이미 쓴 높이
-
-    def free_h(y):
-        return all(abs(y - u) >= 0.1 for u in used_h)
-
-    long_h: list[tuple[float, int, int, str]] = []  # 열을 건너뛰는 가로선 (높이, 시작 열, 끝 열, 넷)
-
-    def free_span(y, c0, c1, net):
-        return all(n == net or abs(y - u) >= 0.1 or c1 < a or b < c0 for u, a, b, n in long_h)
-
-    pin_h = [nd.pin_xy(p)[1] for nd in nodes.values() for p in nd.pins]  # 우회선이 핀 높이와 겹치지 않게
-
-    def free_gap(y):
-        return free_h(y) and all(abs(y - u) >= 0.1 for u in pin_h)
-
-    for ls in loads.values():  # 위·아래 핀으로 들어가는 가로선 높이를 먼저 잡아 둔다
-        for lkey, lpin in ls:
-            if side_pin(nodes[lkey], lpin):
-                used_h.append(approach_y(nodes[lkey], lpin))
-                net_l = next((n for n, l2 in loads.items() if (lkey, lpin) in l2), "")
-                long_h.append((approach_y(nodes[lkey], lpin), nodes[lkey].level - 1, nodes[lkey].level, net_l))
-    entries: dict[int, list[tuple[str, float]]] = {}
-    exits: dict[int, list[tuple[str, float]]] = {}
-
-    def chan(k, net, y1, y2):
-        vertical.setdefault(k, []).append((net, min(y1, y2), max(y1, y2)))
-        return ("X", k, net)
-
-    for net, ls in loads.items():
-        if net not in drivers:
+        if net not in drivers or not ls:
             continue
-        dkey, dpin = drivers[net][0]
-        dn = nodes[dkey]
-        yd = dn.pin_xy(dpin)[1]
-        for lkey, lpin in ls:
-            ln = nodes[lkey]
-            yl = approach_y(ln, lpin)
-            c, d = dn.level, ln.level
-            if d == c + 1:
-                wp = [(chan(c, net, yd, yl), yd), (("X", c, net), yl)]
-            elif d > c + 1:
-                mids = range(c + 1, d)
-                if all(not blocked(yd, m) for m in mids) and free_span(yd, c, d - 1, net):
-                    long_h.append((yd, c, d - 1, net))
-                    wp = [(chan(d - 1, net, yd, yl), yd), (("X", d - 1, net), yl)]
-                elif all(not blocked(yl, m) for m in mids) and free_span(yl, c, d - 1, net):
-                    long_h.append((yl, c, d - 1, net))
-                    wp = [(chan(c, net, yd, yl), yd), (("X", c, net), yl)]
-                else:
-                    cands = {tops + 0.35, bottoms - 0.35}
-                    for m in mids:
-                        spans = sorted((nodes[k].y - nodes[k].spec.h / 2, nodes[k].y + nodes[k].spec.h / 2) for k in cols[m])
-                        for (a0, a1), (b0, b1) in zip(spans, spans[1:]):
-                            cands.add((a1 + b0) / 2)
-                        for a0, a1 in spans:  # 막는 도형 바로 위·아래
-                            cands.update((a1 + 0.2, a0 - 0.2))
-                    target = (yd + yl) / 2
-                    ok = [y for y in cands if all(not blocked(y, m) for m in mids) and free_gap(y)
-                          and free_span(y, c, d - 1, net)]
-                    if ok:
-                        yg = min(ok, key=lambda y: (abs(y - target), y))
-                    else:
-                        yg = tops + 0.35
-                        while not free_h(yg):
-                            yg += 0.12
-                    used_h.append(yg)
-                    long_h.append((yg, c, d - 1, net))
-                    wp = [(chan(c, net, yd, yg), yd), (("X", c, net), yg),
-                          (chan(d - 1, net, yg, yl), yg), (("X", d - 1, net), yl)]
-            else:  # 되먹임: 위나 아래로 돌아간다
-                go_top = (tops - max(yd, yl)) <= (min(yd, yl) - bottoms)
-                if go_top:
-                    lane = tops + 0.3
-                    while not free_h(lane):
-                        lane += 0.15
-                    lane_top += 1
-                else:
-                    lane = bottoms - 0.3
-                    while not free_h(lane):
-                        lane -= 0.15
-                    lane_bot += 1
-                used_h.append(lane)
-                wp = [(chan(c, net, yd, lane), yd), (("X", c, net), lane),
-                      (chan(max(d - 1, 0), net, lane, yl), lane), (("X", max(d - 1, 0), net), yl)]
-            plans.append((net, dkey, dpin, lkey, lpin, wp))
-            # 가로선이 통로에 들어오는(왼쪽에서) 곳과 나가는(오른쪽으로) 곳을 기록 → 트랙 순서 제약
-            seq = [(w[0][1], w[1]) for w in wp]
-            entries.setdefault(seq[0][0], []).append((net, yd))
-            for (k1, y1), (k2, y2) in zip(seq, seq[1:]):
-                if k1 != k2 and abs(y1 - y2) < 1e-9 and k2 > k1:
-                    exits.setdefault(k1, []).append((net, y1))
-                    entries.setdefault(k2, []).append((net, y1))
-            exits.setdefault(seq[-1][0], []).append((net, yl))
+        d = drivers[net][0]
+        for lk, lp in ls:
+            ledges.append(LEdge(net, d, (lk, lp)))
+    res = layout(lnodes, ledges, budget)
 
-    # 통로별 트랙: 넷마다 한 트랙. 같은 높이에서 왼쪽에서 들어오는 넷(P)의 트랙은 오른쪽으로 나가는
-    # 다른 넷(Q)의 트랙보다 왼쪽이어야 두 가로선이 겹치지 않는다 (겹치면 연결된 것처럼 보인다).
-    tracks: dict[tuple[int, str], int] = {}
-    ntracks: dict[int, int] = {}
-    for k, segs in vertical.items():
-        span: dict[str, list[float]] = {}
-        for net, a, b in segs:
-            s = span.setdefault(net, [a, b])
-            s[0], s[1] = min(s[0], a), max(s[1], b)
-        base = sorted(span, key=lambda n: (-span[n][1], n))
-        after: dict[str, set[str]] = {n: set() for n in base}  # n의 트랙 → 이 넷들보다 왼쪽
-        for p_net, y in entries.get(k, []):
-            for q_net, y2 in exits.get(k, []):
-                if p_net != q_net and abs(y - y2) < 0.03 and p_net in after and q_net in after:
-                    after[p_net].add(q_net)
-        indeg = {n: 0 for n in base}
-        for n in base:
-            for q in after[n]:
-                indeg[q] += 1
-        order, ready = [], [n for n in base if indeg[n] == 0]
-        while ready:
-            ready.sort(key=base.index)
-            n = ready.pop(0)
-            order.append(n)
-            for q in after[n]:
-                indeg[q] -= 1
-                if indeg[q] == 0:
-                    ready.append(q)
-        if len(order) < len(base):  # 제약이 서로 꼬이면 기본 순서
-            order = base
-        for i, n in enumerate(order):
-            tracks[(k, n)] = i
-        ntracks[k] = len(order)
+    # 통로 양쪽에 둘 글자·깃발 자리
+    ncols = res["ncols"]
+    lres = [0.0] * ncols
+    rres = [0.0] * ncols
 
-    chanw = [max(0.6, 0.4 + 0.13 * ntracks.get(k, 0)) for k in range(len(cols))]
-    MARGIN = 0.5
-    xleft = [MARGIN]
-    for k in range(1, len(cols)):
-        xleft.append(xleft[k - 1] + colw[k - 1] + chanw[k - 1])
-    for k, col in enumerate(cols):
-        for key in col:
-            nodes[key].x = xleft[k] + colw[k] / 2
+    def out_label(net: str) -> str:
+        w = nl.widths.get(net, 1)
+        if label_nets:
+            return f"{short(net, 18)} /{w}" if w > 1 else short(net, 18)
+        return f"/{w}" if w > 1 else ""
 
-    def track_x(k, net):
-        return xleft[k] + colw[k] + 0.22 + 0.13 * tracks.get((k, net), 0)
-
-    # 세로 위치를 페이지 안으로 (제목 줄 자리 포함)
-    lanes_top = max([tops] + used_h)
-    lanes_bot = min([bottoms] + used_h)
-    lo = min(lanes_bot, bottoms) - MARGIN
-    for nd in nodes.values():
-        nd.y -= lo
-    height = max(lanes_top, tops) - lo + MARGIN + 0.45
-    width = xleft[-1] + colw[-1] + MARGIN
+    flag_specs = {}
+    for (k, p), (net, role) in list(flags_in.items()) + list(flags_out.items()):
+        if role == "boundary":
+            shown = short(_disp(net), 22)
+            spec, pin = tag_symbol(shown + " ◀ 범위 밖", True, "#808080", "#FFFFFF", dashed=True, size=6)
+            spec.data = [("깃발", "범위 밖 (cone·depth 경계에서 잘림)"), ("넷", net)]
+            flag_specs[(k, p, True)] = (spec, pin)
+            continue
+        color = clock_colors.get(net, CLOCK_COLOR) if role == "clock" else RESET_COLOR
+        incoming = (k, p) in flags_in
+        drv_page = links.get("driver_page", {}).get(net)
+        shown = short(_disp(net), 22)
+        if incoming and drv_page and str(drv_page).startswith("§"):
+            tok = str(drv_page)[1:-1]
+            spec, pin = tag_symbol(shown + " (p000)", incoming, color, "#FFFFFF", size=6)
+            spec.text = f"{shown} (§p{tok}§)"
+            spec.links = [(f"{shown} 구동 페이지", f"§n{tok}§")]
+        else:
+            text = shown + (f" (p{links.get('page_no', {}).get(drv_page, '?')})" if incoming and drv_page else "")
+            spec, pin = tag_symbol(text, incoming, color, "#FFFFFF", size=6)
+            if incoming and drv_page:
+                spec.links = [(f"{net} 구동 페이지", drv_page)]
+        spec.data = [("깃발", "클록" if role == "clock" else "리셋"), ("넷", net)]
+        if role == "clock" and net in clock_colors:
+            spec.data.append(("클록 도메인", net))
+        flag_specs[(k, p, incoming)] = (spec, pin)
+    # 레지스터 테두리를 클록 도메인 색으로 (깃발과 같은 색)
+    for key, c in cell_of.items():
+        if c.kind in ("reg", "rlatch", "dff", "latch", "icg"):
+            ck = next((n for p2, n in c.pins.items() if _pin_role(c, p2) == "clock" and n), "")
+            col = clock_colors.get(ck)
+            if col and nodes[key].spec.children:
+                body = nodes[key].spec.children[0]
+                body.line = col
+                nodes[key].spec.data.append(("클록 도메인", ck))
+    for key, ln in lnodes.items():
+        c = cell_of.get(key)
+        col = ln.col
+        for p in ln.pins:
+            s = ln.side(p)
+            if s == "R" and col < ncols:
+                need = 0.0
+                if (key, p) in flags_out:
+                    need = flag_specs[(key, p, False)][0].w + 0.12
+                net = c.pins.get(p) if c else (key.split(":", 1)[1] if ln.kind == "in" else None)
+                if net and net in loads and loads[net]:
+                    t = out_label(net)
+                    if t:
+                        need = max(need, text_w(t, 6) + 0.06)
+                lres[col] = max(lres[col], need)
+            elif s == "L" and col > 0:
+                need = 0.0
+                if (key, p) in flags_in:
+                    need = flag_specs[(key, p, True)][0].w + 0.12
+                if c and p in c.consts:
+                    need = max(need, max(0.32, text_w(short(c.consts[p], 14), 6) + 0.16) + 0.12)
+                rres[col - 1] = max(rres[col - 1], need)
+    fin = finish(res, lnodes, ledges, lres, rres, bottom=BAND_H)
+    width = fin["width"]
+    height = fin["top"] + HEADER_H + 0.2
+    for key, nd in nodes.items():
+        ln = lnodes[key]
+        nd.x, nd.y = ln.x, ln.y
 
     page = Page(page_name or nl.name, width, height)
-    title = ShapeSpec(x=MARGIN + 1.5, y=height - 0.3, w=3.0, h=0.3, text=nl.name, fill=None, line=None,
+    title = ShapeSpec(x=0.5 + 1.6, y=height - 0.32, w=3.2, h=0.3, text=nl.name, fill=None, line=None,
                       line_pt=None, font_pt=10, bold=True, text_align=0)
     page.add(title)
     for nd in nodes.values():
@@ -1199,71 +1562,95 @@ def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False,
         page.add(nd.spec)
 
     expected = []
-    routes_by_net: dict[str, list[list[tuple[float, float]]]] = {}
+    n_cdc_conns = 0
     conns_by_net: dict[str, list[ConnSpec]] = {}
     conns_by_pair: dict[tuple[str, str], list] = {}
-    for net, dkey, dpin, lkey, lpin, wp in plans:
-        dn, ln = nodes[dkey], nodes[lkey]
-        p0, p1 = dn.pin_xy(dpin), ln.pin_xy(lpin)
-        pts = [p0]
-        for (xs, y) in wp:
-            x = track_x(xs[1], xs[2])
-            pts.append((x, y - lo))
-        if side_pin(ln, lpin):  # 아래(위)에서 핀 바로 밑(위)까지 와서 세로로
-            pts.append((p1[0], approach_y(ln, lpin)))  # 노드는 이미 페이지 좌표로 옮겨짐
-        pts.append(p1)
-        clean = [pts[0]]
-        for p in pts[1:]:
-            if abs(p[0] - clean[-1][0]) > 1e-6 or abs(p[1] - clean[-1][1]) > 1e-6:
-                clean.append(p)
-        # 한 줄 위의 가운데 점 제거
-        route = [clean[0]]
-        for i in range(1, len(clean) - 1):
-            a, b, c2 = route[-1], clean[i], clean[i + 1]
-            if (abs(a[0] - b[0]) < 1e-6 and abs(b[0] - c2[0]) < 1e-6) or (abs(a[1] - b[1]) < 1e-6 and abs(b[1] - c2[1]) < 1e-6):
-                continue
-            route.append(b)
-        route.append(clean[-1])
-        conn = ConnSpec(route=route, src=(dn.spec, dn.pins[dpin][0]), dst=(ln.spec, ln.pins[lpin][0]),
-                        data=[("넷", net)], line_pt=1.0)
+    for e in ledges:
+        dn, ln = nodes[e.src[0]], nodes[e.dst[0]]
+        w = nl.widths.get(e.net, 1)
+        cdata = [("넷", e.net)] + ([("폭", str(w))] if w > 1 else [])
+        color = None
+        if e.net in cdc and e.dst[0].startswith("cell:"):
+            cdata.append(("CDC", cdc[e.net]))
+            color = CDC_COLOR
+            n_cdc_conns += 1
+        elif route_clocks and e.net in clock_colors:
+            color = clock_colors[e.net]
+        conn = ConnSpec(route=e.route, src=(dn.spec, dn.pins[e.src[1]][0]), dst=(ln.spec, ln.pins[e.dst[1]][0]),
+                        data=cdata, line_pt=BUS_PT if w > 1 else (1.5 if color == CDC_COLOR else 1.0))
+        if color:
+            conn.line = color
         page.connect(conn)
-        conns_by_net.setdefault(net, []).append(conn)
-        conns_by_pair.setdefault((dkey, lkey), []).append((conn, lpin))
-        expected.append((dn.spec.id, ln.spec.id, net))
-        routes_by_net.setdefault(net, []).append(route)
-
-    # 넷 이름은 넷마다 한 번만: 가장 긴 가로 구간을 가진 선에 붙인다 (갈래마다 붙이면 겹친다)
-    if label_nets:
-        def _longest_h(c):
-            return max((abs(b[0] - a[0]) for a, b in zip(c.route, c.route[1:]) if abs(a[1] - b[1]) < 1e-6), default=0.0)
-        for net, cs in conns_by_net.items():
-            max(cs, key=_longest_h).text = net
-
-    # 갈림점에 점 찍기: 한 점에서 같은 넷의 선이 세 방향 이상으로 나가면 갈림점
-    dots = 0
-    for net, routes in routes_by_net.items():
-        if len(routes) < 2:
+        conns_by_net.setdefault(e.net, []).append(conn)
+        conns_by_pair.setdefault((e.src[0], e.dst[0]), []).append((conn, e.dst[1]))
+        expected.append((dn.spec.id, ln.spec.id, e.net))
+    # 버스 폭 /n (와 넷 이름): 넷마다 한 번, 구동 핀 바로 오른쪽 위
+    for net, cs in conns_by_net.items():
+        t = out_label(net)
+        if not t:
             continue
-        segs = [(a, b) for r in routes for a, b in zip(r, r[1:])]
-        points = {(round(x, 4), round(y, 4)) for r in routes for x, y in r}
-        for px, py in points:
-            dirs = set()
-            for (ax, ay), (bx, by) in segs:
-                if abs(ax - bx) < 1e-6 and abs(ax - px) < 1e-4 and min(ay, by) - 1e-4 <= py <= max(ay, by) + 1e-4:
-                    if max(ay, by) > py + 1e-4:
-                        dirs.add("U")
-                    if min(ay, by) < py - 1e-4:
-                        dirs.add("D")
-                elif abs(ay - by) < 1e-6 and abs(ay - py) < 1e-4 and min(ax, bx) - 1e-4 <= px <= max(ax, bx) + 1e-4:
-                    if max(ax, bx) > px + 1e-4:
-                        dirs.add("R")
-                    if min(ax, bx) < px - 1e-4:
-                        dirs.add("L")
-            if len(dirs) >= 3:
-                r = 0.035
-                page.add(ShapeSpec(x=px, y=py, w=2 * r, h=2 * r, fill="#000000", line="#000000", line_pt=0.5,
-                                   geoms=[Geom().ellipse(0.5, 0.5, 0.5, 0.5)]))
-                dots += 1
+        x0, y0 = cs[0].route[0]
+        tw = text_w(t, 6)
+        page.add(ShapeSpec(x=x0 + 0.04 + tw / 2, y=y0 + 0.085, w=tw, h=0.13, text=t, fill=None, line=None,
+                           line_pt=None, font_pt=6, text_align=0, data=[("넷 이름표", net)]))
+    # 깃발·상수 꼬리표: 핀 옆에 짧은 선으로 붙인다
+    n_flags = n_tags = 0
+    for (k, p, incoming), (spec, pin) in flag_specs.items():
+        nd = nodes[k]
+        px, py = nd.pin_xy(p)
+        side = lnodes[k].side(p)
+        if side in ("B", "T"):
+            sy = -1 if side == "B" else 1
+            spec.x, spec.y = px, py + sy * 0.3
+            spec.pins = [(0.5, 1.0 if side == "B" else 0.0)]
+            route = [(px, spec.y + sy * -spec.h / 2), (px, py)]
+        elif incoming:
+            spec.x, spec.y = px - 0.08 - spec.w / 2, py
+            route = [(px - 0.08, py), (px, py)]
+        else:
+            spec.x, spec.y = px + 0.08 + spec.w / 2, py
+            route = [(px, py), (px + 0.08, py)]
+        page.add(spec)
+        net = spec.data[1][1]
+        if incoming:
+            conn = ConnSpec(route=route, src=(spec, 0), dst=(nd.spec, nd.pins[p][0]), data=[("넷", net)], line_pt=1.0)
+            expected.append((spec.id, nd.spec.id, net))
+        else:
+            conn = ConnSpec(route=route, src=(nd.spec, nd.pins[p][0]), dst=(spec, 0), data=[("넷", net)], line_pt=1.0)
+            expected.append((nd.spec.id, spec.id, net))
+        page.connect(conn)
+        n_flags += 1
+    for key, c in cell_of.items():
+        nd = nodes[key]
+        for p, lit in c.consts.items():
+            if p not in nd.pins:
+                continue
+            spec, pin = tag_symbol(short(lit, 14), True, "#444444", "#F4F4F4", size=6)
+            spec.data = [("상수", lit)]
+            px, py = nd.pin_xy(p)
+            side = lnodes[key].side(p)
+            if side in ("B", "T"):
+                sy = -1 if side == "B" else 1
+                spec.x, spec.y = px, py + sy * 0.3
+                spec.pins = [(0.5, 1.0 if side == "B" else 0.0)]
+                route = [(px, spec.y - sy * spec.h / 2), (px, py)]
+            else:
+                spec.x, spec.y = px - 0.08 - spec.w / 2, py
+                route = [(px - 0.08, py), (px, py)]
+            page.add(spec)
+            page.connect(ConnSpec(route=route, src=(spec, 0), dst=(nd.spec, nd.pins[p][0]),
+                                  data=[("넷", lit), ("상수", "예")], line_pt=1.0))
+            expected.append((spec.id, nd.spec.id, lit))
+            n_tags += 1
+
+    if label_nets:   # 넷 이름은 구동 핀 옆 글자로 이미 붙였다 (버스 폭과 함께)
+        pass
+    dots = 0
+    for x, y in fin["dots"]:
+        r = 0.035
+        page.add(ShapeSpec(x=x, y=y, w=2 * r, h=2 * r, fill="#000000", line="#000000", line_pt=0.5,
+                           geoms=[Geom().ellipse(0.5, 0.5, 0.5, 0.5)]))
+        dots += 1
 
     if highlight:
         warnings += _apply_highlight(nl, page, nodes, conns_by_pair, highlight, width, height)
@@ -1271,9 +1658,21 @@ def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False,
     kinds: dict[str, int] = {}
     for c in nl.cells:
         kinds[c.label.upper()] = kinds.get(c.label.upper(), 0) + 1
+    used = {c.kind for c in nl.cells}
     info = {"cells": len(nl.cells), "kinds": kinds, "inputs": len(nl.inputs), "outputs": len(nl.outputs),
-            "nets": len(set(drivers) | set(loads)), "wires": len(plans), "feedback": len(back), "dots": dots,
-            "columns": len(cols), "warnings": warnings, "expected": expected, "size": (page.width, page.height)}
+            "nets": len(set(drivers) | set(loads)), "wires": len(ledges), "feedback": len(res["back"]), "dots": dots,
+            "columns": res["ncols"], "warnings": warnings, "expected": expected, "size": (page.width, page.height),
+            "flags": n_flags, "tags": n_tags, "used_kinds": used, "buses": any(w > 1 for w in nl.widths.values()),
+            "offpage": len(nl.offin) + len(nl.offout), "crossings_est": res["crossings_est"],
+            "flag_kinds": {r for _, r in list(flags_in.values()) + list(flags_out.values()) if r != "boundary"},
+            "undriven": sum(1 for k, nd in nodes.items() if nd.spec.dash and nd.spec.line != UNKNOWN_COLOR
+                            and nd.kind == "in"),
+            "undriven_nets": undriven, "undriven_out": undriven_out, "boundary": boundary, "multi_drv": multi_drv,
+            "bbox": [c.name for c in nl.cells if c.kind == "bbox"],
+            "cdc": n_cdc_conns, "clock_domains": sorted({n for n, r in list(flags_in.values()) + list(flags_out.values())
+                                                         if r == "clock" and n in clock_colors}
+                                                        | {e.net for e in ledges if e.net in clock_colors}),
+            "nodes": nodes, "conns_by_pair": conns_by_pair}
     return page, info
 
 
@@ -1302,9 +1701,13 @@ def _apply_highlight(nl: Netlist, page: Page, nodes: dict, conns_by_pair: dict, 
     # 클록 뿌리 포트: 첫 클록 셀(공통 경로가 없으면 각 가지의 첫 셀)로 들어가는 입력 포트
     first = trunk[0] if trunk else None
     root = None
-    for (a, b), cs in conns_by_pair.items():
-        if a.startswith("in:") and b in ([first] if first else keys(hl.get("launch", [])[:1] + hl.get("capture", [])[:1])):
-            root = a
+    targets = [first] if first else keys(hl.get("launch", [])[:1] + hl.get("capture", [])[:1])
+    cands = [a for (a, b) in conns_by_pair if a.startswith("in:") and b in targets]
+    cp = str(hl.get("common_point", "")).split("/")[0]
+    clock_ports = [a for a in cands if a[3:] in set(nl.meta.get("clocks", ()) if isinstance(nl.meta, dict) else ())]
+    # 공통점 이름과 같은 포트 > 클록 넷 포트 > 첫 후보 (선택 신호 같은 다른 입력을 뿌리로 잡지 않게)
+    root = next((a for a in cands if a[3:] == cp), None) or (clock_ports[0] if clock_ports else None) or \
+        (cands[0] if len(cands) == 1 else None)
     head = ([root] if root else []) + trunk
     if head:
         chains.append(("common", head))
@@ -1320,12 +1723,11 @@ def _apply_highlight(nl: Netlist, page: Page, nodes: dict, conns_by_pair: dict, 
             for p, n in c.pins.items():
                 if p not in c.outs:
                     sinks.setdefault(n, []).append((c.name, p))
-        start = cells[lreg]
         prev = {lreg: None}
-        queue = [lreg]
+        queue = deque([lreg])
         found = False
         while queue and not found:
-            cur = queue.pop(0)
+            cur = queue.popleft()
             c = cells[cur]
             if cur != lreg and c.kind in ("dff", "latch"):
                 continue
@@ -1341,12 +1743,13 @@ def _apply_highlight(nl: Netlist, page: Page, nodes: dict, conns_by_pair: dict, 
                 if found:
                     break
         if found:
-            path, n = [], creg
-            while n is not None:
+            path, n = [creg], prev[creg]
+            while n is not None and n not in path:   # launch == capture(버스로 합친 레지스터)면 되먹임 고리
                 path.append(n)
-                n = prev[n]
+                n = prev.get(n)
+            if path[-1] != lreg:
+                path.append(lreg)
             chains.append(("data", keys(path[::-1])))
-        del start
     marked = set()
     for role, chain in chains:
         col = HL_COLORS[role]

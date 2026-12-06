@@ -21,7 +21,7 @@ AI 앱 설정 예 (claude_desktop_config.json 등):
         "visio": {
           "command": "python",
           "args": ["/path/to/visio_mcp_server.py"],
-          "env": {"VISIO_ALLOWED_DIRS": "/Users/me/Downloads"}
+          "env": {"VISIO_ALLOWED_DIRS": "/Users/<you>/Downloads"}
         }
       }
     }
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import errno
 import os
 import posixpath
 import re
@@ -71,6 +72,18 @@ SEARCH_BUDGET_S = 40.0
 SIMILAR_THRESHOLD = 0.6
 MAX_OCR_IMAGES_PER_CALL = 40
 OCR_MIN_EDGE = 100
+def _time_budget() -> float:
+    """create_visio_schematic 호출 하나의 전체 시간 예산 (초). 기본 9초 — 1 MB 입력도 10초 안에 끝나거나 멈춘다
+    (저장·다시 읽기 확인 시간 여유 포함).
+    큰 설계를 일부러 그릴 때만 VISIO_TIME_BUDGET_S로 늘린다 (2~300)."""
+    try:
+        v = float(os.environ.get("VISIO_TIME_BUDGET_S", "") or 9.0)
+    except ValueError:
+        v = 9.0
+    return max(2.0, min(v, 300.0))
+
+
+RTLNA_TIMEOUT_S = 8.0       # rtlna 자식 프로세스 상한 (남은 예산이 더 적으면 그만큼)
 
 V = "http://schemas.microsoft.com/office/visio/2012/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -90,25 +103,38 @@ def _q(tag: str) -> str:
 def _allowed_dirs() -> list[Path]:
     """VISIO_ALLOWED_DIRS 환경변수로 접근 가능 디렉터리를 제한한다 (여러 개는 OS 경로 구분자로).
 
-    설정하지 않으면 홈 디렉터리 전체가 허용된다. 사내에서 쓸 때는 반드시 지정하는 것을 권장한다.
+    설정하지 않았거나 비어 있으면 빈 목록 → 어떤 파일도 읽거나 쓰지 않는다 (홈 폴더 전체를 암묵적으로 허용하지 않는다).
     """
     raw = os.environ.get("VISIO_ALLOWED_DIRS", "")
-    if not raw:
-        return [Path.home()]
-    return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    return [Path(p.strip()).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
 
 
-def _resolve(path_str: str) -> Path:
-    """경로를 검증하고 해석한다. 허용 범위 밖이면 예외를 던진다."""
+_NO_ALLOWED_DIRS = (
+    "VISIO_ALLOWED_DIRS 환경변수가 설정되지 않아 어떤 파일도 읽거나 쓰지 않습니다.\n"
+    "쓸 폴더를 지정한 뒤 서버를 다시 시작하세요 (여러 개는 '" + os.pathsep + "'로 구분). 예:\n"
+    "  claude mcp add visio -s user -e VISIO_ALLOWED_DIRS=/Users/<you>/Downloads -- "
+    "/path/to/.venv/bin/python /path/to/visio_mcp_server.py"
+)
+
+
+def _resolve(path_str: str, for_write: bool = False) -> Path:
+    """경로를 검증하고 해석한다. 허용 범위 밖이면 예외를 던진다.
+    상대 경로: 읽기는 허용 폴더들에서 있는 파일을 찾고, 쓰기(for_write)는 항상 첫 번째 허용 폴더 기준
+    (다른 허용 폴더에 같은 이름 파일이 있어도 그 파일을 덮어쓰지 않는다)."""
+    if not _allowed_dirs():
+        raise ValueError(_NO_ALLOWED_DIRS)
     path = Path(path_str).expanduser()
-    if not path.is_absolute():
+    if not path.is_absolute() and for_write:
+        path = (_allowed_dirs()[0] / path).resolve()
+    elif not path.is_absolute():
         for base in _allowed_dirs():
             candidate = (base / path).resolve()
             if candidate.exists():
                 path = candidate
                 break
         else:
-            path = path.resolve()
+            # 아직 없는 파일(저장 경로): 첫 번째 허용 폴더 기준 (서버 작업 폴더가 아니라)
+            path = (_allowed_dirs()[0] / path).resolve()
     else:
         path = path.resolve()
 
@@ -945,26 +971,27 @@ def ocr_visio(path: str, pages: str = "", min_size: int = OCR_MIN_EDGE) -> str:
 # ---------------------------------------------------------------- 만들기 (넷리스트·PPTX → vsdx)
 
 def _out_path(save_path: str, overwrite: bool) -> Path:
-    out = _resolve(save_path)
+    out = _resolve(save_path, for_write=True)
     if out.suffix.lower() != ".vsdx":
         raise ValueError("저장 파일 이름은 .vsdx로 끝나야 합니다.")
     if not out.parent.is_dir():
         raise ValueError(f"저장할 폴더가 없습니다: {out.parent}")
+    if out.is_dir():
+        raise ValueError(f"저장 경로가 폴더입니다: {out.name} — 파일 이름(.vsdx)을 주세요.")
     if out.exists() and not overwrite:
         raise ValueError(f"이미 있는 파일입니다: {out.name} — 덮어쓰려면 overwrite=true")
     return out
 
 
-def _check_glue(out: Path, expected: list[tuple[int, int]]) -> str:
-    """저장한 파일을 다시 읽어 연결선이 의도한 도형끼리 붙어 있는지 확인한다."""
-    doc = _load(out)
-    got = Counter((e.get("begin"), e.get("end")) for e in doc.pages[0].ends.values())
-    want = Counter((str(a), str(b)) for a, b in expected)
-    missing = sum((want - got).values())
-    extra = sum((got - want).values())
-    if not missing and not extra:
-        return f"자체 확인: 다시 읽은 연결 {sum(got.values())}개가 넷리스트와 모두 일치"
-    return f"자체 확인: 불일치 — 빠진 연결 {missing}, 예상 밖 연결 {extra} (버그일 수 있으니 알려주세요)"
+def _err(exc: Exception) -> str:
+    """ValueError는 그대로, OSError는 한국어 한 줄 (영어 원문 '[Errno 21] …' 대신)."""
+    if isinstance(exc, OSError) and not isinstance(exc, ValueError):
+        why = {errno.EISDIR: "폴더입니다", errno.EACCES: "권한이 없습니다", errno.EPERM: "권한이 없습니다",
+               errno.ENOSPC: "디스크 공간이 부족합니다", errno.ENOENT: "없습니다", errno.EROFS: "읽기 전용입니다",
+               errno.EEXIST: "이미 있습니다"}.get(exc.errno, "파일 작업에 실패했습니다")
+        name = Path(exc.filename).name if getattr(exc, "filename", None) else ""
+        return _reply(f"파일 오류: {name + ' — ' if name else ''}{why}")
+    return _reply(str(exc))
 
 
 def _viewer_html() -> Path | None:
@@ -1064,123 +1091,298 @@ def _open_in_viewer(vsdx: Path, launch: bool = True) -> str:
         return f"뷰어: {out}{note} (브라우저를 열지 못했습니다: {exc})"
 
 
+class _VerifyError(Exception):
+    pass
+
+
+def _missing_ports(doc: "Doc", ports: dict, page_unit: dict) -> list[str]:
+    """입력의 포트 목록(모듈마다)과 파일에 그려진 포트 도형(데이터 '포트'=입력/출력, '넷')을 비교한다.
+    빠진 포트 이름들 (없으면 빈 목록) — 그림이 '모두 일치'라고 말하기 전에 확인."""
+    import vsdx_writer
+    found: dict[int, set] = {}
+    for pg in doc.pages:
+        ui = page_unit.get(pg.name)
+        if ui is None:
+            ui = next((u for n, u in page_unit.items() if vsdx_writer.clean(n) == pg.name), None)
+        if ui is None:
+            continue
+        for sh in pg.shapes.values():
+            d = dict(sh.data)
+            kind = d.get("포트")
+            if kind in ("입력", "출력") and "넷" in d:
+                found.setdefault(ui, set()).add(("in" if kind == "입력" else "out", d["넷"]))
+    miss = []
+    for ui, want in ports.items():
+        got = found.get(ui, set())
+        for dr, net in want:
+            if (dr, _short(vsdx_writer.clean(net), 120)) not in got:
+                miss.append(f"{'입력' if dr == 'in' else '출력'} {net}")
+    return miss
+
+
+def _check_glue_pages(out: Path, expected: dict[str, list], budget=None, ports: dict | None = None,
+                      page_unit: dict | None = None) -> tuple[str, bool, list[str]]:
+    """저장한 파일을 다시 읽어 페이지마다 연결선이 의도한 도형끼리 붙어 있는지 확인한다. ports가 있으면 입력의
+    포트가 하나도 빠지지 않고 그려졌는지도 확인한다 (빠진 포트 목록을 함께 돌려준다).
+    페이지 이름은 파일에 쓸 때처럼 제어 문자를 지운 이름으로 비교한다. 페이지마다 시간 예산을 확인한다."""
+    import vsdx_writer
+    doc = _load(out)
+    miss_ports = _missing_ports(doc, ports, page_unit or {}) if ports else []
+    by_name = {vsdx_writer.clean(pg.name): pg for pg in doc.pages}
+    missing = extra = total = 0
+    for name, exp in expected.items():
+        if budget is not None:
+            budget.check()
+        pg = by_name.get(vsdx_writer.clean(name))
+        got = Counter((e.get("begin"), e.get("end")) for e in pg.ends.values()) if pg else Counter()
+        want = Counter((str(a), str(b)) for a, b, *_ in exp)
+        missing += sum((want - got).values())
+        extra += sum((got - want).values())
+        total += sum(got.values())
+    if not missing and not extra:
+        return f"자체 확인: 다시 읽은 연결 {total}개가 넷리스트와 모두 일치 (페이지 {len(expected)}장)", True, miss_ports
+    return (f"자체 확인: 불일치 — 빠진 연결 {missing}, 예상 밖 연결 {extra} (버그일 수 있으니 알려주세요)", False,
+            miss_ports)
+
+
+_CTRL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _reply(text: str) -> str:
+    """도구 답: 입력에서 온 제어 문자(NUL·ESC …)를 '?'로 (터미널·로그를 흐트러뜨리지 않게)."""
+    return _CTRL.sub("?", _clean(text))
+
+
+def sch_short(s: str, n: int) -> str:
+    s = str(s or "")
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def _incomplete(rep: dict) -> list[str]:
+    """그림이 입력을 다 보여 주지 못하는 이유들 (있으면 '모두 일치'라고 말하지 않는다)."""
+    out = []
+    if rep.get("undriven"):
+        out.append(f"구동하는 곳이 없는 넷 {len(rep['undriven'])}개")
+    if rep.get("undriven_out"):
+        out.append(f"구동하는 곳이 없는 출력 {len(rep['undriven_out'])}개")
+    if rep.get("multi_drv"):
+        out.append(f"구동이 둘 이상인 넷 {len(rep['multi_drv'])}개")
+    if rep.get("bbox"):
+        out.append(f"정의 없는 모듈(블랙박스, 핀 방향 추측) {len(rep['bbox'])}개")
+    if rep.get("ports_missing"):
+        out.append(f"그림에 없는 포트 {len(rep['ports_missing'])}개 ({', '.join(rep['ports_missing'][:5])})")
+    return out
+
+
 @mcp.tool()
 def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_nets: bool = False,
                            overwrite: bool = False, open_viewer: bool = True, liberty: str = "",
-                           skew: str = "", skew_pairs: str = "3") -> str:
-    """논리 회로 넷리스트로 Visio 회로도(.vsdx)를 만든다. 게이트 기호(AND·OR·NAND·NOR·XOR·XNOR·NOT·BUF),
-    D 플립플롭·래치·2:1 MUX, 표준 셀(TSMC·ARM·sky130 이름)은 논리 함수대로 게이트 나무로 그린다
-    (AOI/OAI/AO/OA, IND/INR/IIND, IAO/IOA, AOAI/OAOI, MAOI/MOAI, a2bb2oi 같은 반전 입력은 동그라미),
-    가산기·ICG·3상태 버퍼·지연·타이 셀은 전용 기호, 그 밖의 셀은 핀 이름 상자로 그리고, 선은 모두 게이트 핀(연결점)에 붙인다
-    (Visio에서 게이트를 옮겨도 선이 따라온다). 신호는 왼쪽→오른쪽, 되먹임은 위·아래로 돌린다.
+                           skew: str = "", skew_pairs: str = "3", engine: str = "auto", top: str = "",
+                           instance: str = "", cone: str = "", depth: int = -1, flatten: bool = False,
+                           max_cells: int = 40, bit_level: bool = False, route_clocks: bool = False) -> str:
+    """RTL(Verilog·SystemVerilog·VHDL)이나 게이트 넷리스트로 읽기 쉬운 Visio 회로도(.vsdx)를 만든다.
+    결과로 저장 경로, 페이지 목록(페이지마다 셀 수), 자체 확인(다시 읽은 연결이 넷리스트와 같은지), 경고를 돌려준다.
+    회로도를 그려 달라거나, RTL·넷리스트 구조를 그림으로 보고 싶을 때 쓴다. 다 그린 뒤 preview_visio로 페이지를 확인한다.
+
+    RTL(.v/.sv/.vhd/.vhdl, .f 파일 목록)은 rtl-netlist-analyzer로 elaboration 해서 버스 단위로 그린다:
+    레지스터(폭 [n-1:0], 클록 삼각형, 리셋 R), n:1 MUX 사다리꼴(아래 S 선택), 연산 블록(+ − × < ==),
+    게이트·리덕션은 IEEE 모양, CONCAT/자르기는 버스 리퍼, 상수는 회색 꼬리표. 여러 비트 신호는 굵은 선 하나 + "/8".
+    배치는 왼쪽(입력)→오른쪽(출력) 단계별 열, 레지스터는 자기 열, 선 교차를 줄이고, 되먹임은 위·아래로 돌린다.
+    클록·리셋은 선을 끌지 않고 이름 깃발로 붙인다 (route_clocks=true면 선으로).
+    크면 나눈다: 하위 모듈은 최상위 페이지에 포트가 달린 블록, 모듈마다 자기 페이지 (블록 클릭 → 하위, ▲ → 상위).
+    한 페이지 셀은 max_cells개까지 — 넘으면 클록 도메인·출력 콘으로 나누고, 페이지 사이 신호는 상대 페이지 번호가 적힌
+    노란 꼬리표(클릭하면 이동). 페이지마다 범례·제목 칸(설계·모듈·소스·페이지 x/y), 3장보다 많으면 목차 페이지.
+    게이트 넷리스트(구조적 Verilog·JSON)는 예전처럼 표준 셀 기호(AOI/OAI 나무, 가산기, ICG …)로 그리고,
+    비트별 레지스터 q_reg[0..7]은 버스 기호 하나로 묶는다 (bit_level=true면 예전처럼 비트마다).
 
     그림(회로도 이미지)에서 옮길 때: 먼저 그림을 보고 넷리스트를 쓰고, 사용자에게 확인받은 뒤 이 도구를 쓴다.
 
     Args:
-        netlist: 넷리스트 텍스트, 또는 .v/.json 파일 경로.
+        netlist: 파일 경로(.v .sv .vhd .vhdl .f .json) 또는 넷리스트 텍스트.
+            .json은 rtlna `export --format schematic` 결과이거나 예전 넷리스트 JSON
+            ({"name","inputs","outputs","cells":[{"name","type","pins":{핀:넷}}]}).
             구조적 Verilog 예: "module fa(input A, input B, input Ci, output S, output Co); wire n1,n2,n3;
               xor U1(n1, A, B); xor U2(S, n1, Ci); and U3(n2, n1, Ci); and U4(n3, A, B); or U5(Co, n2, n3); endmodule"
-              기본 게이트는 (출력, 입력...) 순서, 셀은 .핀(넷) 이름 연결 (예: DFF U7(.D(d), .CK(clk), .Q(q))).
-            JSON 예: {"name": "fa", "inputs": ["A","B"], "outputs": ["Y"],
-              "cells": [{"name": "U1", "type": "nand", "inputs": ["A","B"], "output": "Y"},
-                        {"name": "F1", "type": "dff", "pins": {"D": "Y", "CLK": "clk", "Q": "q"}}]}
         save_path: 저장할 .vsdx 경로 (허용 폴더 안).
-        title: 문서 제목 (비우면 모듈 이름).
-        label_nets: 선마다 넷 이름 글자를 붙인다 (기본은 도형 데이터에만 저장).
-        overwrite: 같은 이름 파일이 있으면 덮어쓴다.
-        open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다
-            (사용자가 만든 같은 이름 html은 덮어쓰지 않고 <이름>.visio-view.html에 쓴다).
-        liberty: .lib 파일 경로(여러 개면 쉼표로). 주면 셀 함수·핀 방향·순차 여부를 이름 추측 대신 Liberty에서 읽는다
-            (라이브러리마다 다른 MAOI·MOAI·IOA 같은 셀도 정확히 그린다).
-        skew: rtl-netlist-analyzer `rtlna skew --json` 결과(파일 경로 또는 JSON 텍스트, 한 쌍짜리 dict도 됨).
-            주면 스큐 쌍마다 페이지를 하나씩 만들어 공통 클록 경로(보라)·launch 가지(빨강)·capture 가지(파랑)·
-            데이터 경로(초록)를 색칠하고, 갈림점(CPPR 공통점)에 주황 표시, 두 레지스터를 옅게 칠하고, 범례를 단다.
-        skew_pairs: 그릴 쌍. 숫자면 |skew|가 큰 순서로 그만큼 (기본 3),
-            "_442_->_421_/D, u1/q_reg" 처럼 쓰면 launch·capture 이름(일부만 써도 됨)이 맞는 쌍만.
+        title: 설계 이름 (비우면 최상위 모듈 이름).
+        label_nets: 넷마다 이름을 구동 핀 옆에 한 번 적는다 (기본은 버스 폭 "/n"만, 이름은 도형 데이터).
+        overwrite: 같은 이름 파일이 있으면 덮어쓴다 (기본 false: 덮어쓰지 않음).
+        open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다.
+        liberty: .lib 경로(여러 개면 쉼표). 셀 함수·핀 방향을 이름 추측 대신 Liberty에서 읽는다.
+        skew: rtlna `skew --json` 결과(경로 또는 JSON). 쌍마다 페이지 하나에 공통 클록 경로(보라)·launch(빨강)·
+            capture(파랑)·데이터 경로(초록)를 색칠한다 (이때 클록은 선으로 그리고, RTL은 평평하게 펼친다).
+        skew_pairs: 그릴 쌍. 숫자면 |skew| 큰 순서로 그만큼 (기본 3), "launch->capture, ..."면 이름이 맞는 쌍만.
+        engine: "auto"(기본: 동작 기술·여러 모듈이면 RTL, 아니면 게이트 넷리스트), "netlist", "rtl".
+        top: 최상위 모듈 이름 (비우면 자동).
+        instance: 이 인스턴스 경로(u_core/u_alu)와 그 아래만 그린다.
+        cone: 이 넷 이름(글롭, 예 "cnt*")의 입력·출력 쪽 셀만 그린다 (신호 하나 디버깅용).
+        depth: instance·계층 단계 수 (cone과 함께면 셀 단계 수, 기본 4). -1이면 제한 없음.
+        flatten: 계층을 펼쳐 한 모듈로 그린다 (셀 이름 u_a/u_b/셀).
+        max_cells: 한 페이지에 둘 셀 기호 수 상한 (기본 40, 5~200). 페이지는 22×17 in 안에서 이만큼까지 채운다.
+        bit_level: 비트마다 따로 그린다 (예전 방식).
+        route_clocks: 클록·리셋도 깃발 대신 선으로 잇는다.
     """
     try:
-        import schematic
+        import schematic_job
         import vsdx_writer
-        src = netlist.strip()
-        if src and "\n" not in src and src.lower().endswith((".v", ".sv", ".json", ".txt")):
-            src = _resolve(src).read_text(encoding="utf-8", errors="replace")
+        from layout import Budget
         out = _out_path(save_path, overwrite)
-        nl = schematic.parse(src)
-        lib_note = ""
-        if liberty.strip():
-            n_lib = 0
-            for lp in [x.strip() for x in liberty.split(",") if x.strip()]:
-                n_lib += schematic.apply_liberty(nl, _resolve(lp).read_text(encoding="utf-8", errors="replace"))
-            lib_note = f"Liberty로 정한 셀 {n_lib}개"
-        if not nl.cells:
-            why = "\n".join(f"- {w}" for w in nl.warnings[:10])
-            return "넷리스트에서 셀(게이트)을 찾지 못했습니다. 형식 예시는 도구 설명을 보세요." + (f"\n{why}" if why else "")
-        hl_pairs = _skew_selection(skew, skew_pairs) if skew.strip() else []
+        opts = schematic_job.Options(title=title, label_nets=label_nets, engine=engine, top=top, instance=instance,
+                                     cone=cone, depth=depth, flatten=flatten, max_cells=max_cells,
+                                     bit_level=bit_level, route_clocks=route_clocks, liberty=liberty, skew=skew,
+                                     skew_pairs=skew_pairs)
+        t0 = time.time()
+        total_s = _time_budget()
+        budget = Budget(total_s)
+        opts.timeout = max(1.0, min(RTLNA_TIMEOUT_S if total_s <= 9.5 else total_s - 1.0, total_s - 1.0))
+        job = schematic_job.make(netlist, opts, _resolve, _allowed_dirs())
+        budget.check()
+        hl_pairs = _skew_selection(skew, skew_pairs, budget) if skew.strip() else []
         if skew.strip() and not hl_pairs:
             return "skew 결과에서 고른 쌍이 없습니다 (skew_pairs를 확인하세요)."
         if hl_pairs:
-            pages, info = [], None
-            for k, rec in enumerate(hl_pairs, 1):
-                pg, inf = schematic.build_page(nl, f"skew {k}: {rec.get('launch')} → {rec.get('capture')}"[:31],
-                                               label_nets, schematic.skew_highlight(rec))
-                pages.append(pg)
-                if info is None:
-                    info = inf
-                else:
-                    info["warnings"] += [w for w in inf["warnings"] if w not in info["warnings"]]
+            pages, rep = schematic_job.draw_skew(job, opts, hl_pairs, budget)
         else:
-            page, info = schematic.build_page(nl, title or nl.name, label_nets)
-            pages = [page]
-        vsdx_writer.save(pages, str(out), title or nl.name)
+            pages, rep = schematic_job.draw_document(job, opts, budget)
+        budget.check()
+
+        def verify(tmp: str):
+            try:
+                return _check_glue_pages(Path(tmp), rep["expected"], budget, rep.get("ports_expected"),
+                                         rep.get("page_unit"))
+            except schematic_job.LayoutTimeout:
+                raise
+            except Exception as exc:     # 다시 읽지 못하는 파일은 최종 이름으로 내보내지 않는다
+                raise _VerifyError(type(exc).__name__)
+        # 같은 경로 호출은 차례로. 임시 파일을 다시 읽어 확인한 뒤에만 최종 이름으로 (overwrite=false면 새로 만들 때만)
+        with vsdx_writer.path_lock(out):
+            if out.exists() and not overwrite:
+                raise ValueError(f"이미 있는 파일입니다: {out.name} — 그리는 동안 같은 이름 파일이 생겨 저장하지 않았습니다 "
+                                 "(덮어쓰려면 overwrite=true)")
+            check, glue_ok, miss_ports = vsdx_writer.save(pages, str(out), job["design"], overwrite=overwrite,
+                                                          check=budget.check, verify=verify)
+        rep["ports_missing"] = miss_ports
+    except _VerifyError as exc:
+        return (f"저장할 파일을 다시 읽지 못해 저장하지 않았습니다 ({exc}). 예전 파일은 그대로입니다. 입력과 함께 알려 "
+                "주세요.")
+    except schematic_job.LayoutTimeout:
+        return (f"시간 예산({_time_budget():.1f}초)을 넘어 멈췄습니다. top·instance·cone·depth로 범위를 좁히거나 max_cells를 "
+                "줄여 주세요 (큰 설계를 일부러 그릴 때는 서버 설정 VISIO_TIME_BUDGET_S로 예산을 늘릴 수 있습니다).")
     except (ValueError, OSError) as exc:
-        return str(exc)
+        return _err(exc)
     except ImportError as exc:
         return f"필요한 패키지가 없습니다: {exc} — pip install -r requirements.txt"
-    w, h = info["size"]
-    kinds = ", ".join(f"{k} {n}" for k, n in sorted(info["kinds"].items()))
+    except RecursionError:
+        return "입력이 너무 깊게 중첩되어 그리지 못했습니다."
+    except Exception as exc:  # 예상 못 한 입력: 추적 정보 대신 읽을 수 있는 한 줄
+        return f"회로도를 만들지 못했습니다: {type(exc).__name__}: {exc} (입력과 함께 알려 주세요)"
+    kinds = ", ".join(f"{k} {n}" for k, n in sorted(rep["kinds"].items(), key=lambda t: (-t[1], t[0]))[:14])
+    issues = _incomplete(rep)
+    head = check
+    if rep.get("boundary") and glue_ok and not issues:
+        head = check.replace("모두 일치", "일치") + (f" — 단, 그린 범위(cone·depth·스큐 경로) 경계에서 잘린 넷 {rep['boundary']}개는 "
+                                                   "회색 점선 입력으로 표시 (다른 곳에서 구동)")
+    if issues and glue_ok:
+        head = (f"자체 확인: 그림이 불완전합니다 — {', '.join(issues)}. 빨간·주황 '?' 표시를 확인하세요 "
+                f"(다시 읽은 연결 {check.split('연결 ')[1].split('개')[0]}개는 그린 넷리스트와 같음).")
+    oversize = rep.get("oversize", [])
     lines = [f"저장: {out}",
-             f"셀 {info['cells']}개 ({kinds}) · 입력 {info['inputs']} · 출력 {info['outputs']} · 넷 {info['nets']} · "
-             f"선 {info['wires']} · 갈림점 {info['dots']} · 되먹임 {info['feedback']} · 페이지 {w:.1f}×{h:.1f}in",
-             _check_glue(out, [(a, b) for a, b, _ in info["expected"]])]
-    guessed = sorted({c.label for c in nl.cells if c.func_src == "guess"})
-    if lib_note:
-        lines.append(lib_note)
+             f"설계 {job['design']} · 셀 {rep['cells']}개 ({kinds}) · 페이지 {len(pages)}장 · {time.time() - t0:.1f}초",
+             head]
+    if rep.get("domains"):
+        lines.append("클록 도메인: " + ", ".join(d for d, _ in rep["domains"][:8])
+                     + (f" 외 {len(rep['domains']) - 8}개" if len(rep["domains"]) > 8 else "")
+                     + (f" · 도메인을 넘는 선(CDC) {rep['cdc']}개 (자주색)" if rep.get("cdc") else " · CDC 없음"))
+    lines.append("페이지 크기: 상한 22×17 in (넘을 때만 나누고, 작은 페이지는 이웃과 합침)"
+                 + (f" — 상한을 넘는 페이지 {len(oversize)}장: {', '.join(oversize[:5])} (더 나눌 수 없음: 셀 하나 또는 강조 경로가 큼)" if oversize
+                    else " — 모든 페이지가 상한 안") + (f" · 크기 때문에 {rep['splits']}번 더 나눴습니다" if rep.get("splits") else "")
+                 + (f" · 작은 페이지 {rep['merges']}번 합침" if rep.get("merges") else ""))
+    lines += ["", "| 페이지 | 이름 | 담은 것 | 셀 | 선 | 깃발 | 다른 페이지 연결 | 크기(in) |", "|---|---|---|---|---|---|---|---|"]
+    for r in rep["pages"][:40]:
+        w, h = r["size"]
+        about = sch_short(r.get("about", ""), 60) or "-"
+        lines.append(f"| {r['no']} | {r['name']} | {about} | {r['cells']} | {r['wires']} | {r['flags']} | {r['offpage']} | "
+                     f"{w:.1f}×{h:.1f}{' ⚠ 큼' if r.get('oversize') else ''} |")
+    if len(rep["pages"]) > 40:
+        lines.append(f"| … | 나머지 {len(rep['pages']) - 40}장 생략 | | | | | | |")
+    if rep.get("undriven") or rep.get("undriven_out"):
+        lines.append("구동하는 곳을 찾지 못한 넷 (빨간 '?'): " + ", ".join((rep.get("undriven", []) + rep.get("undriven_out", []))[:12])
+                     + (" …" if len(rep.get("undriven", [])) + len(rep.get("undriven_out", [])) > 12 else ""))
     for k, rec in enumerate(hl_pairs, 1):
-        lines.append(f"페이지 {k}: {rec.get('launch')} → {rec.get('capture')}  skew {rec.get('skew')}  "
+        lines.append(f"skew 페이지 {k}: {rec.get('launch')} → {rec.get('capture')}  skew {rec.get('skew')}  "
                      f"공통점 {rec.get('common_point') or '-'}  {' '.join(rec.get('flags') or [])}")
-    if guessed:
-        lines.append("이름으로 미루어 그린 셀 (라이브러리마다 다를 수 있어 liberty로 확인 권장): " + ", ".join(guessed))
-    if info["warnings"]:
-        lines.append("경고:\n" + "\n".join(f"- {x}" for x in info["warnings"][:30]))
+    if job["notes"]:
+        lines.append("")
+        lines += [f"- {x}" for x in job["notes"][:10]]
+    if job["rtl_warnings"]:
+        lines.append("rtl-netlist-analyzer 경고:\n" + "\n".join(f"- {x}" for x in job["rtl_warnings"][:10]))
+    if rep["warnings"]:
+        lines.append("경고:\n" + "\n".join(f"- {x}" for x in rep["warnings"][:30]))
+        if len(rep["warnings"]) > 30:
+            lines.append(f"- … 경고 {len(rep['warnings']) - 30}개 더")
     if open_viewer:
         lines.append(_open_in_viewer(out))
-    lines.append("모양 확인: preview_visio로 미리보기를 볼 수 있습니다.")
-    return "\n".join(lines)
+    lines.append("모양 확인: preview_visio(path, page=N)로 페이지별 미리보기를 볼 수 있습니다.")
+    return _reply("\n".join(lines))
 
 
-def _skew_selection(skew: str, which: str) -> list[dict]:
-    """rtlna skew --json 결과에서 그릴 쌍을 고른다."""
+SKEW_MAX_ITEMS = 200      # skew_pairs에 적을 수 있는 이름 쌍 수 상한
+SKEW_SCAN_MAX = 5000      # 이름 일부로 찾을 때 훑는 기록 수 상한 (항목 200 × 5000 = 1백만 비교 이하)
+SKEW_MAX_MB = 20          # skew JSON 크기 상한
+
+
+def _skew_selection(skew: str, which: str, budget=None) -> list[dict]:
+    """rtlna skew --json 결과에서 그릴 쌍을 고른다. 선형: 이름 쌍은 중복을 빼고 SKEW_MAX_ITEMS개까지, 정확히 맞는
+    이름은 사전으로 찾고, 고른 기록은 id 집합으로 기억하고, 페이지 상한(SKEW_MAX_PAGES)만큼 고르면 멈춘다."""
     import json as _json
+    import schematic_job
     src = skew.strip()
     if not src.startswith(("{", "[")):
-        src = _resolve(src).read_text(encoding="utf-8", errors="replace")
+        f = _resolve(src)
+        if f.stat().st_size > SKEW_MAX_MB * 1_048_576:
+            raise ValueError(f"skew 파일이 너무 큽니다 (> {SKEW_MAX_MB} MB).")
+        src = f.read_text(encoding="utf-8", errors="replace")
+    elif len(src) > SKEW_MAX_MB * 1_048_576:
+        raise ValueError(f"skew JSON이 너무 큽니다 (> {SKEW_MAX_MB} MB).")
     data = _json.loads(src)
-    recs = data.get("pairs", [data]) if isinstance(data, dict) else list(data)
-    recs = [r for r in recs if isinstance(r, dict) and r.get("launch") and r.get("capture")]
-    which = (which or "").strip()
+    recs = data.get("pairs", [data]) if isinstance(data, dict) else list(data) if isinstance(data, list) else []
+    recs = [r for r in recs if isinstance(r, dict) and isinstance(r.get("launch"), str) and isinstance(r.get("capture"), str)
+            and r.get("launch") and r.get("capture")]
+    which = (which or "").strip() if isinstance(which, str) else str(which)
+    cap = schematic_job.SKEW_MAX_PAGES
     if not which or which.isdigit():
-        n = int(which or 3)
+        n = min(int(which or 3), cap) if len(which) < 6 else cap
         recs = sorted(recs, key=lambda r: -abs(r["skew"]) if isinstance(r.get("skew"), (int, float)) else 0)
         return recs[:max(1, n)]
-    out = []
-    for item in [x.strip() for x in which.split(",") if x.strip()]:
+    items = list(dict.fromkeys(x.strip() for x in which.split(",") if x.strip()))
+    if len(items) > SKEW_MAX_ITEMS:
+        raise ValueError(f"skew_pairs에 쌍이 {len(items)}개입니다 — {SKEW_MAX_ITEMS}개까지 적어 주세요 "
+                         f"(한 번에 그리는 쌍은 {cap}개까지).")
+    exact: dict[tuple[str, str], int] = {}
+    by_launch: dict[str, int] = {}
+    for i, r in enumerate(recs):
+        exact.setdefault((r["launch"], r["capture"]), i)
+        by_launch.setdefault(r["launch"], i)
+    chosen: list[int] = []
+    taken: set[int] = set()
+    for k, item in enumerate(items):
+        if budget is not None and k % 4 == 0:
+            budget.check()
         a, _, b = item.partition("->")
         a, b = a.strip(), b.strip()
-        for r in recs:
-            if a in r["launch"] and (not b or b in r["capture"]) and r not in out:
-                out.append(r)
+        hit = exact.get((a, b)) if b else by_launch.get(a)
+        if hit is None or hit in taken:
+            hit = None
+            for i, r in enumerate(recs[:SKEW_SCAN_MAX]):   # 이름 일부만 적은 경우: 앞쪽 SKEW_SCAN_MAX개만 훑기
+                if i not in taken and a in r["launch"] and (not b or b in r["capture"]):
+                    hit = i
+                    break
+        if hit is not None and hit not in taken:
+            taken.add(hit)
+            chosen.append(hit)
+            if len(chosen) >= cap:
                 break
-    return out
+    return [recs[i] for i in chosen]
 
 
 @mcp.tool()
@@ -1207,14 +1409,19 @@ def pptx_to_visio(path: str, save_path: str, slides: str = "", overwrite: bool =
         out = _out_path(save_path, overwrite)
         chosen = None
         if slides.strip():
-            chosen = []
-            for part in slides.split(","):
+            chosen = set()
+            for part in slides.split(",")[:1000]:
                 a, _, b = part.strip().partition("-")
-                chosen += list(range(int(a), int(b or a) + 1))
-        pages, st = pptx_convert.convert(str(src), chosen)
-        vsdx_writer.save(pages, str(out), src.stem)
+                lo, hi = int(a), int(b or a)
+                # 범위가 커도 실제 슬라이드 수(파일 안)까지만 의미가 있다 → 상한을 두어 큰 목록을 만들지 않는다
+                chosen.update(range(max(1, lo), min(hi, lo + 100_000, 1_000_000) + 1))
+        pages, st = pptx_convert.convert(str(src), sorted(chosen) if chosen is not None else None)
+        with vsdx_writer.path_lock(out):
+            if out.exists() and not overwrite:
+                raise ValueError(f"이미 있는 파일입니다: {out.name} — 덮어쓰려면 overwrite=true")
+            vsdx_writer.save(pages, str(out), src.stem, overwrite=overwrite)
     except (ValueError, OSError) as exc:
-        return str(exc)
+        return _err(exc)
     except ImportError as exc:
         return f"필요한 패키지가 없습니다: {exc} — pip install -r requirements.txt"
     except Exception as exc:  # 손상된 pptx 등
@@ -1289,4 +1496,9 @@ def summarize_diagram(path: str) -> str:
 
 
 if __name__ == "__main__":
+    try:
+        import rtl_input
+        rtl_input._install_signal_handlers()   # 서버가 끝나면 rtlna 자식 프로세스 그룹도 끝낸다
+    except ImportError:
+        pass
     mcp.run()
