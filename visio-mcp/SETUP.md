@@ -76,7 +76,7 @@ Windows:
 - pptx_to_visio: PowerPoint 슬라이드에 그린 도형 → .vsdx (슬라이드 하나 = 페이지 하나)
   - 위치·크기·회전·뒤집기·채움·선(굵기·점선·화살표)·글자, 기본 도형 약 40종과 자유형(custGeom) 경로, 그림, 그룹(풀어서)
   - 도형에 붙은 연결선은 Visio에서도 같은 자리에 붙입니다. 표·차트·SmartArt는 건너뛰고 경고로 알려줍니다.
-- preview_visio: 페이지를 PNG로 간이 렌더링 (만든 결과를 눈으로 확인용, Visio 화면과 완전히 같지는 않음)
+- preview_visio: 페이지를 PNG로 렌더링 (visio-viewer와 같은 규칙 — 마스터·스타일 상속, 호·타원호, 점선, 화살표, 글자 줄바꿈·정렬, 배경 페이지, 그림). Visio 화면과 완전히 같지는 않음
 - 저장은 VISIO_ALLOWED_DIRS 안에만, .vsdx로만. 같은 이름 파일은 overwrite=true일 때만 덮어씁니다.
 
 ### 회로도 그림(이미지)을 Visio로
