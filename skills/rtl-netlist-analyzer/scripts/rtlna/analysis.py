@@ -57,8 +57,11 @@ class ClockModel:
             self._from_sdc(sdc)
         for name, nets in (manual or {}).items():
             ids = [nl.net_id(n) for n in nets]
+            if None in ids:          # VHDL names are case-insensitive (stored lower-case)
+                ids = [i if i is not None else nl.net_id(n.lower()) for i, n in zip(ids, nets)]
             if None in ids:
-                raise SystemExit('--clock %s: net not found: %s' % (name, nets))
+                raise SystemExit('--define-clock %s=%s: net not found: %s' % (
+                    name, ','.join(nets), ', '.join(n for n, i in zip(nets, ids) if i is None)))
             self._add(ClockDef(name, ids, 'manual'))
         if not self.clocks:
             self._auto_detect()
@@ -898,36 +901,52 @@ class Analyzer:
         prs, truncated = self.pairs(limit=limit)
         by_cap = defaultdict(list)
         for s, sn, key, nets, kind, dv in prs:
-            if s[0] != 'R' or key[0] is None:
+            if key[0] is None:
                 continue
-            lclk = set(cm.clocks_of(s[1]))
+            # a register, or an input port whose SDC input delay names another (e.g. virtual) clock
+            lclk = self.start_clocks(s, sn)
             cclk = set(cm.clocks_of(key[0]))
             for a in lclk:
                 for b in cclk:
-                    rel = cm.relation(a, b)
+                    rel = cm.relation(a, b) if a in cm.clocks else 'unrelated'
                     if rel in ('unrelated', 'async-declared'):
-                        by_cap[(key[0], b)].append((s[1], a, rel, dv, key[1], sn, nets))
+                        by_cap[(key[0], b)].append((s, a, rel, dv, key[1], sn, nets))
         res = []
         src_fanout = defaultdict(set)
+        # outputs of crossing capture registers are possibly metastable: never "quiet" control signals
+        self._noisy = {net for (creg, _) in by_cap for _, net in nl.regs[creg].outs}
         for (creg, cclk), lst in by_cap.items():
             C = nl.regs[creg]
-            srcs = sorted({nl.regs[x[0]].name for x in lst})
+            srcs = sorted({self.start_name(x[0]) for x in lst})
             sclks = sorted({x[1] for x in lst})
             max_lv = max(x[3][3] for x in lst)
             for x in lst:
-                src_fanout[x[0]].add(creg)
+                src_fanout[self.start_name(x[0])].add(creg)
             sync, chain = self._sync_chain(C, cclk)
             status = []
-            if C.kind == 'icg':
+            bbc = getattr(nl, 'bb_clock', {})
+            thru = self._through_blackbox(C, {x[5] for x in lst})
+            if C.cell in bbc:
+                status.append('INTO-BLACKBOX(%s: unknown)' % C.name)
+            elif C.kind == 'icg':
                 status.append('ASYNC->ICG-ENABLE')
+            elif thru:
+                status.append('THROUGH-BLACKBOX(%s: unknown)' % ', '.join(thru[:3]))
             elif C.kind == 'macro':
                 status.append('ASYNC->MACRO')
             elif sync >= 2:
                 status.append('SYNC-%dFF' % sync)
             else:
                 status.append('NO-SYNC')
-            if max_lv > 0 and 'ASYNC->ICG-ENABLE' not in status:
+            cross = {x[5] for x in lst}
+            pins = {x[4] for x in lst}
+            fan = {n for p, n in C.data if p in pins}
+            in_flop = max_lv <= 1 and len(cross) == 1 and cross <= fan and self._quiet(fan - cross, cclk)
+            if max_lv > 0 and 'ASYNC->ICG-ENABLE' not in status and not in_flop:
                 status.append('COMB-LOGIC-BEFORE-SYNC')
+            frm = sorted({nl.regs[x[0][1]].name for x in lst if x[0][0] == 'R' and nl.regs[x[0][1]].cell in bbc})
+            if frm:
+                status.append('FROM-BLACKBOX(%s: unknown)' % ', '.join(frm[:3]))
             if len(srcs) > 1:
                 status.append('CONVERGENCE(%d sources)' % len(srcs))
             async_pins = {q for q, _ in C.async_}
@@ -935,17 +954,66 @@ class Analyzer:
                 status.append('ASYNC-RESET-CROSSING')
             exc = []
             for x in lst:
-                e = self.exceptions_for(('R', x[0]), x[5], {x[1]}, (creg, x[4]), x[6], {cclk}) if self.rexc else []
+                e = self.exceptions_for(x[0], x[5], {x[1]}, (creg, x[4]), x[6], {cclk}) if self.rexc else []
                 exc.append(self.exc_label(e) or ('clock_groups' if x[2] == 'async-declared' else ''))
             constrained = all(exc)
             res.append(dict(capture=C.name, capture_clock=cclk, source_clocks=sclks, sources=srcs[:8],
                             n_sources=len(srcs), relation=sorted({x[2] for x in lst}), max_levels=max_lv,
                             sync_chain=chain, status=status, constrained=constrained,
                             constraints=sorted(set(e for e in exc if e))))
-        div = {nl.regs[r].name: sorted(nl.regs[c].name for c in caps)
-               for r, caps in src_fanout.items() if len(caps) > 1}
+        div = {r: sorted(nl.regs[c].name for c in caps) for r, caps in src_fanout.items() if len(caps) > 1}
         res.sort(key=lambda r: ('NO-SYNC' not in r['status'], r['capture']))
         return res, div, truncated
+
+    def _through_blackbox(self, C, cross, budget=20000):
+        """Names of black boxes (undefined modules/entities, drawn as combinational) on the fan-in of the
+        capture register C: the crossing passes through logic that is not known."""
+        nl = self.nl
+        cells = nl.cells
+        seen = set()
+        todo = [n for _, n in C.data]
+        found = []
+        while todo and len(seen) < budget:
+            n = todo.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            for m, ci in nl.bwd[n]:
+                if ci is not None and cells[ci].info.kind == 'blackbox' and cells[ci].name not in found:
+                    found.append(cells[ci].name)
+                todo.append(m)
+        return sorted(found)
+
+    def _quiet(self, nets, clk):
+        """True if every net is a primary input, a constant or the output of a register clocked only by
+        `clk`: such a signal next to the crossing bit in a synchronizer flop's D logic is its own
+        synchronous reset / enable, which cannot glitch the crossing."""
+        nl = self.nl
+        if not nets:
+            return True
+        if getattr(self, '_qdrv', None) is None:
+            self._qdrv = {net: r for r, R in enumerate(nl.regs) for _, net in R.outs}
+            self._pis = set(nl.pi)
+        todo, seen = list(nets), set()
+        while todo:                       # through combinational logic (e.g. an inverted reset), bounded
+            n = todo.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            if len(seen) > 64 or n in getattr(self, '_noisy', ()):
+                return False
+            if n in self._pis or n in nl.const:
+                continue
+            r = self._qdrv.get(n)
+            if r is not None:
+                if set(self.cm.clocks_of(r)) <= {clk}:
+                    continue
+                return False
+            ins = nl.bwd[n]
+            if not ins:
+                return False
+            todo.extend(i for i, _ in ins)
+        return True
 
     def _sync_chain(self, C, clk):
         nl, cm = self.nl, self.cm
@@ -966,7 +1034,8 @@ class Analyzer:
             R2 = nl.regs[r2]
             if R2.kind != 'flop' or clk not in cm.clocks_of(r2):
                 break
-            if len({n for p, n in R2.data if p == p2}) != 1:
+            fan = {n for p, n in R2.data if p == p2}
+            if q not in fan or not self._quiet(fan - {q}, clk):
                 break
             chain.append(R2.name)
             cur = R2
@@ -982,7 +1051,8 @@ class Analyzer:
             F.append(dict(severity=sev, category=cat, line=line, message=msg))
 
         if sdc is None:
-            add('ERROR', 'sdc', 'no SDC given (--sdc); clocks were auto-detected')
+            add('INFO', 'sdc', 'no SDC given (--sdc): clocks were auto-detected; clock, CDC and structure checks '
+                               'below; I/O delays and path exceptions need an SDC')
         else:
             for sev, line, msg in sdc.findings:
                 add(sev, 'sdc-parse', msg, line)
@@ -1064,12 +1134,13 @@ class Analyzer:
             for net in nl.pi:
                 if net in clk_roots or net in nl.const or ('input', net) in self.io_seen:
                     continue
-                if any(True for _ in self._reaches_reg(net)):
+                if net in self._reg_reach():
                     add('WARN', 'io', 'input %s has no set_input_delay (paths from it are unconstrained)'
                         % nl.port_of_net[net])
             for net in nl.po:
                 if ('output', net) not in self.io_seen and self.pe.back_cone([net]) & set(nl.start_of):
-                    add('WARN', 'io', 'output %s has no set_output_delay' % nl.port_of_net[net])
+                    add('WARN', 'io', 'output %s has no set_output_delay' % nl.out_port_of.get(net,
+                                                                                         nl.port_of_net[net]))
             for io in sdc.io:
                 if io['clock'] and io['clock'] not in cm.clocks:
                     add('ERROR', 'io', '%s_delay references unknown clock %s' % (io['kind'], io['clock']), io['line'])
@@ -1080,16 +1151,95 @@ class Analyzer:
             for val, objs, line in sdc.case:
                 if not objs:
                     add('ERROR', 'case', 'set_case_analysis %s on objects not found' % val, line)
+        else:
+            # no SDC: list the ports that start / end register paths (they will need I/O delays), per port
+            clk_roots = {n for cd in cm.clocks.values() for n in cd.roots}
+            groups = {}
+            for net in nl.pi:
+                if net in clk_roots or net in nl.const:
+                    continue
+                if net in self._reg_reach():
+                    nm = nl.port_of_net[net]
+                    groups.setdefault(('input', re.sub(r'\[\d+\]$', '', nm)), []).append(nm)
+            reg_starts = {n for n, lst in nl.start_of.items() if any(k == 'R' for k, _ in lst)}
+            port_starts = {n for n, lst in nl.start_of.items() if any(k == 'P' for k, _ in lst)}
+            feed = {}
+            fan = self._out_fanin(reg_starts, port_starts)
+            for net in nl.po:
+                has_reg, ports = fan(net)
+                nm = nl.out_port_of.get(net, nl.port_of_net[net])
+                base = re.sub(r'\[\d+\]$', '', nm)
+                if has_reg:
+                    groups.setdefault(('output', base), []).append(nm)
+                elif ports:                         # only input ports in the fan-in: a feed-through
+                    ins = feed.setdefault(base, [[], set()])
+                    ins[0].append(nm)
+                    ins[1].update(ports)
+            for (d, base), bits in sorted(groups.items()):
+                add('INFO', 'io', '%s %s%s %s registers (needs set_%s_delay in the SDC)' % (
+                    d, base, ' (%d bits)' % len(bits) if len(bits) > 1 else '',
+                    'reaches' if d == 'input' else 'is driven from', d))
+            for base, (bits, srcs) in sorted(feed.items()):
+                src = sorted(srcs)
+                add('INFO', 'io', 'output %s%s is a combinational feed-through of input %s%s (no register; needs '
+                    'input and output delays or set_max_delay in the SDC)' % (
+                        base, ' (%d bits)' % len(bits) if len(bits) > 1 else '', ', '.join(src[:4]),
+                        ' ...' if len(src) > 4 else ''))
         order = {'ERROR': 0, 'WARN': 1, 'INFO': 2}
         F.sort(key=lambda f: (order[f['severity']], f['category'], f['line'] or 0))
         return F, matrix
 
+    def _out_fanin(self, reg_starts, port_starts, keep=9):
+        """net -> (a register starts in its fan-in, input-port base names in its fan-in (at most `keep`)).
+        One dynamic-programming pass in topological order over the fan-in of all outputs (linear; outputs that
+        share logic such as a hub are not walked again); with combinational loops: one walk per output."""
+        nl = self.nl
+        rel = self.pe.back_cone(list(nl.po))
+        order, pos, loops = nl.topo()
+        if any(n in rel for n in loops):
+            def walk(net):
+                cone = self.pe.back_cone([net])
+                return bool(cone & reg_starts), {re.sub(r'\[\d+\]$', '', nl.port_of_net[x])
+                                                  for x in cone & port_starts}
+            return walk
+        info = {}
+        empty = (False, frozenset())
+        for n in sorted(rel, key=pos.__getitem__):
+            r = n in reg_starts
+            ps = set()
+            if n in port_starts:
+                ps.add(re.sub(r'\[\d+\]$', '', nl.port_of_net[n]))
+            for m, _ in nl.bwd[n]:
+                a = info.get(m, empty)
+                r = r or a[0]
+                ps |= a[1]                  # the smallest `keep` names of a union = those of the parts' smallest
+            info[n] = (r, frozenset(sorted(ps)[:keep]) if len(ps) > keep else frozenset(ps))
+        return lambda net: (info[net][0], set(info[net][1]))
+
+    def _reg_reach(self):
+        """Nets from which some register input is reachable (one backward walk from all register endpoints)."""
+        rr = getattr(self, '_rr', None)
+        if rr is None:
+            nl = self.nl
+            seeds = [n for n, lst in nl.end_of.items() if any(r is not None for r, _ in lst)]
+            rr = self._rr = self.pe.back_cone(seeds)
+        return rr
+
     def _reaches_reg(self, net):
-        for n in self.pe.fwd_cone([net]):
-            for r, p in self.nl.end_of.get(n, ()):
+        """The first register reached forward from net (a lazy walk: stops at the first hit)."""
+        nl = self.nl
+        seen = {net}
+        st = [net]
+        while st:
+            n = st.pop()
+            for r, p in nl.end_of.get(n, ()):
                 if r is not None:
                     yield r
                     return
+            for o, _ in nl.fwd[n]:
+                if o not in seen:
+                    seen.add(o)
+                    st.append(o)
 
     def _check_exceptions(self, add, limit):
         nl, cm = self.nl, self.cm

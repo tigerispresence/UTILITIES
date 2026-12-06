@@ -2,8 +2,8 @@
 
 ## 설치
 
-    cd /path/to/UTILITIES/visio-mcp
-    /opt/homebrew/bin/python3 -m venv .venv
+    cd <visio-mcp 폴더>
+    python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
 
 Python 3.11 이상이 필요합니다 (3.10 이하는 pip 설치 단계에서 실패).
@@ -22,16 +22,15 @@ Python 3.11 이상이 필요합니다 (3.10 이하는 pip 설치 단계에서 �
 
 Claude Code:
 
-    claude mcp add visio -s user -e VISIO_ALLOWED_DIRS=/Users/<you>/Downloads -- \
-      /path/to/UTILITIES/visio-mcp/.venv/bin/python \
-      /path/to/UTILITIES/visio-mcp/visio_mcp_server.py
+    claude mcp add visio -s user -e VISIO_ALLOWED_DIRS=<허용 폴더> -e RTLNA_DIR=<rtl-netlist-analyzer 폴더> -- \
+      <visio-mcp 폴더>/.venv/bin/python <visio-mcp 폴더>/visio_mcp_server.py
 
 Claude 앱 (claude_desktop_config.json 의 "mcpServers"):
 
     "visio": {
-      "command": "/path/to/UTILITIES/visio-mcp/.venv/bin/python",
-      "args": ["/path/to/UTILITIES/visio-mcp/visio_mcp_server.py"],
-      "env": {"VISIO_ALLOWED_DIRS": "/Users/<you>/Downloads"}
+      "command": "<visio-mcp 폴더>/.venv/bin/python",
+      "args": ["<visio-mcp 폴더>/visio_mcp_server.py"],
+      "env": {"VISIO_ALLOWED_DIRS": "<허용 폴더>", "RTLNA_DIR": "<rtl-netlist-analyzer 폴더>"}
     }
 
 Claude 앱은 완전히 종료(Cmd+Q) 후 재실행해야 반영됩니다.
@@ -40,6 +39,14 @@ Windows:
 - 설정 파일 위치: `%APPDATA%\Claude\claude_desktop_config.json`
 - JSON 안의 경로는 `\\`로 적습니다: `"C:\\Users\\me\\Downloads"`
 - 허용 폴더 여러 개는 Windows에서 `;`, macOS·Linux에서 `:`로 구분합니다.
+
+환경 변수:
+- VISIO_ALLOWED_DIRS: 읽고 쓸 수 있는 폴더 (꼭 지정하세요. 없거나 비어 있으면 모든 도구가 아무 파일도 읽거나 쓰지 않고
+  설정 방법을 안내합니다). 상대 경로로 준 저장 위치는 첫 번째 허용 폴더 기준입니다.
+- VISIO_TIME_BUDGET_S: create_visio_schematic 한 번의 시간 예산 (기본 9초, 2~300). 넘으면 멈추고 범위를 좁히라고 알려 줍니다.
+- RTLNA_DIR: rtl-netlist-analyzer 스킬 폴더 (RTL 회로도용, 기본 `~/.claude/skills/rtl-netlist-analyzer`;
+  `export --format schematic`과 `--allow-root`를 지원하는 1.2.0 이상이어야 함)
+- VISIO_VIEWER_HTML: visio-viewer index.html 위치 (기본 ../visio-viewer/index.html)
 
 ## 도구
 
@@ -63,37 +70,68 @@ Windows:
 
 ## 만들기 도구 (회로도 · PPTX → Visio)
 
-- create_visio_schematic: 논리 회로 넷리스트 → 회로도 .vsdx
-  - 입력: 구조적 Verilog(`and U1 (y, a, b);`, `DFFRX1 F1 (.D(d), .CK(clk), .Q(q));`) 또는 JSON
-    (`{"inputs": [...], "outputs": [...], "cells": [{"name", "type", "inputs", "output"} 또는 {"name", "type", "pins": {핀: 넷}}]}`).
-    텍스트를 바로 넣거나 .v/.json 파일 경로를 줍니다.
-  - 기호: AND·OR·NAND·NOR·XOR·XNOR·NOT·BUF 게이트 모양, D 플립플롭(클럭 삼각형, 스캔 SI/SE, 리셋·셋)·래치·2:1 MUX,
-    표준 셀은 논리 함수대로 게이트 나무로 그립니다 (반전 입력은 게이트 입구의 동그라미):
-    AOI·OAI·AO·OA(21…2222), IND·INR·IIND (`IND2 = !(!A1 & B1)`), IAO·IOA, AOAI211·OAOI211, MAOI22·MOAI22,
-    sky130 a2bb2oi·a21boi·nand2b (핀 이름이 _N이면 반전).
-    전용 기호: 가산기(Σ FA/HA, 4:2 압축기), 클록 게이트 ICG(인에이블(+TE) → 래치 → AND, CKLH형은 OR),
-    3상태 버퍼·인버터(BUFT·INVT·ebufn: 위쪽 인에이블, 낮은 쪽 활성이면 동그라미), 지연 셀(DEL·dlygate: DLY 삼각형),
-    타이 셀(TIE 1/0), 다수결 MAOI222(MAJ 상자), MUX3·MUX4(상자, 선택 핀은 아래쪽).
-    그 밖의 셀은 핀 이름이 붙은 상자. 입출력 포트는 화살표 모양, 구동 없는 넷은 점선 포트로 표시하고 경고합니다.
-  - 셀 이름: 표준 게이트 이름(and2, NAND2X1), TSMC(ND2D1BWP…, CKND2BWP=클록 인버터, CKND2D2BWP=클록 NAND,
-    AOI21D1BWP, FA1D1BWP, CKLNQD1BWP), sky130(sky130_fd_sc_hd__a21oi_1, __dlclkp_1)을 알아봅니다.
-    DCAP·FILL·TAPCELL 같은 물리 전용 셀은 그리지 않습니다.
-  - liberty="a.lib,b.lib"를 주면 셀 함수·핀 방향·플립플롭/래치/ICG 여부를 Liberty에서 읽습니다 (이름 추측보다 우선).
-    IOA·IAOI·IOAI·MAOI22·MOAI22는 라이브러리마다 정의가 달라, Liberty 없이 그리면 결과에 "이름으로 미루어 그린 셀"로 알려 줍니다.
-  - label_nets=true면 넷 이름을 넷마다 한 번, 가장 긴 가로 구간 바로 위에 붙입니다 (선과 겹치지 않음).
-  - skew=<rtlna skew --json 결과 경로>를 주면 스큐 쌍마다 페이지를 하나씩 만들어 강조합니다:
-    공통 클록 경로(뿌리 → 갈림점) 보라, launch 클록 가지 빨강, capture 클록 가지 파랑, 데이터 경로 초록,
-    갈림점(CPPR 공통점)에 주황 동그라미와 넷 이름, launch·capture 레지스터는 옅은 빨강·파랑 바탕, 위쪽에 범례(쌍·skew·flags).
-    skew_pairs="3"(|skew| 큰 순서로 3쌍, 기본) 또는 "_442_->_421_/D, u1/q_reg"(이름이 맞는 쌍만).
-    예: rtlna skew design.v --same-clock -n 0 --json > skew.json → create_visio_schematic(..., skew="skew.json")
-  - 배치·배선: 입력 → 출력 순서로 왼→오른쪽 열, 직각 배선, 갈림점에 점, 되먹임(플립플롭·래치 루프)은 위·아래로 우회.
-    선은 모두 게이트 핀(연결점)에 붙어 있어 Visio에서 게이트를 옮기면 선이 따라옵니다.
-  - 도형 데이터: 게이트 = 셀·이름·핀(핀=넷), 선 = 넷 이름. read_visio로 다시 읽으면 넷리스트가 그대로 나옵니다.
-  - 저장 후 파일을 다시 읽어 연결이 넷리스트와 같은지 스스로 확인하고 결과를 알려줍니다.
+- create_visio_schematic: RTL(Verilog·SystemVerilog·VHDL) 또는 게이트 넷리스트 → 읽기 쉬운 회로도 .vsdx
+  - 입력 (텍스트 또는 파일 경로):
+    - RTL `.v .sv .vhd .vhdl`, 파일 목록 `.f` → rtl-netlist-analyzer(rtlna)로 elaboration 해서 버스 단위로 그립니다.
+      rtlna 위치: 환경 변수 RTLNA_DIR (기본 `~/.claude/skills/rtl-netlist-analyzer`). 없으면 한국어로 안내합니다.
+    - rtlna `export --format schematic` 결과 JSON (`"schema": "rtlna-schematic/1"`). 모르는 버전·필드·셀 종류는 거부.
+    - 예전 형식: 구조적 Verilog(`and U1 (y, a, b);`, `DFFRX1 F1 (.D(d), .CK(clk), .Q(q));`) 또는 넷리스트 JSON
+      (`{"inputs": [...], "outputs": [...], "cells": [{"name", "type", "pins": {핀: 넷}}]}`).
+    - engine="auto"(기본): 모듈 하나짜리 구조적 넷리스트면 게이트 넷리스트로, always·식 assign·여러 모듈이 있으면 rtlna로.
+      engine="netlist"는 예전 방식만, engine="rtl"은 항상 rtlna.
+  - 기호 (RTL): 레지스터(폭 [7:0], 클록 삼각형, 리셋 R), n:1 MUX 사다리꼴(선택 S는 아래 좁은 쪽), 연산 동그라미
+    (+ - × < ==), 게이트·리덕션은 IEEE 모양, CONCAT·자르기는 검은 막대(버스 리퍼, 가지마다 비트 범위, 가지 24개 넘으면 접음),
+    상수는 값이 적힌 회색 꼬리표(도형 데이터 '값'), 하위 모듈은 포트가 달린 파란 상자(핀 이름 길이에 맞춘 폭),
+    정의가 없는 모듈(블랙박스)은 주황 점선 상자 '? 모듈'(핀 방향은 이름으로 추측, 핀 이름 뒤 '?'),
+    for 문 비트 뒤집기·재배열은 '⇄' 상자 하나. 도형 데이터에 셀 이름·종류·폭·소스 파일:줄(파일 이름만)을 넣습니다.
+  - 기호 (게이트 넷리스트): AND·OR·NAND·NOR·XOR·XNOR·NOT·BUF, D 플립플롭(스캔·리셋·셋)·래치·MUX,
+    AOI·OAI 등 복합 셀은 게이트 나무, 가산기(Σ FA/HA), ICG, 3상태, 지연, 타이 셀. 그 밖은 핀 이름이 붙은 상자.
+    liberty="a.lib,b.lib"를 주면 셀 함수·핀 방향을 Liberty에서 읽습니다 (이름 추측보다 우선).
+  - 버스: 여러 비트 신호는 굵은 선 하나 + "/8". 비트별 레지스터·MUX(q_reg[0..7])는 기호 하나로 합칩니다.
+    bit_level=true면 예전처럼 비트마다 그립니다.
+  - 배치: 왼쪽(입력) → 오른쪽(출력) 단계별 열, 레지스터는 자기 열, 열 사이 순서를 바꿔 선 교차를 줄이고
+    한 넷은 가능한 한 곧게. 되먹임은 위·아래로 돌립니다. 기호끼리는 겹치지 않게 놓습니다 (선 교차·꺾임은 남을 수 있음).
+    클록·리셋은 선 대신 이름 깃발로 붙입니다 — route_clocks=true면 선으로. 클록 도메인마다 색이 달라
+    깃발·레지스터 테두리·(선으로 그릴 때) 클록 선과 범례에 같은 색을 쓰고, 도메인을 넘는 데이터 선(CDC)은 자주색 굵은 선.
+  - 나누기: 하위 모듈마다 자기 페이지 (상자 클릭 → 하위 페이지, 위쪽 "▲ 상위" → 부모). 한 모듈의 셀은 클록 도메인·출력
+    콘 순서로 늘어놓고, 페이지마다 22×17 in 상한 안에 들어가는 만큼(max_cells, 기본 40, 5~200개까지) 채웁니다 — 넘을 때만
+    나눕니다. 셀 5개 이하 페이지는 같은 도메인의 페이지(이웃이 아니어도, 신호를 많이 나누는 페이지 먼저)와 합치거나 이웃과
+    반씩 다시 나눕니다. 22×17 in을 넘는 페이지는 셀 하나가 그보다 클 때만 남고 결과 표에 '⚠ 큼'으로 표시합니다.
+    입력과 연산이 똑같은 조합 셀(같은 식을 여러 번 elaboration한 것)은 하나로 그리고 결과에 그 수를 적습니다.
+    페이지 이름은 'p번호 (도메인) 싱크 이름…' (단어 중간에서 자르지 않고 '외 N'), 제목은 '[p번호/전체]' — Visio 페이지 순서와
+    같습니다. 페이지 사이 신호는 노란 꼬리표 하나에 문서 전체에서 하나뿐인 이름: RTL 이름, 없으면 그 넷을 만든 레지스터·포트
+    이름 + 연산(예 data_rdata_i[15:0]→zext32, operator_i==ALU_AND), 같은 이름이 겹치면 ' #2'. 상대 페이지 번호(정렬, p3–p5처럼
+    묶음, 클릭하면 이동). 같은 버스의 조각이 같은 페이지로 가면 꼬리표 하나 + 리퍼로 합치고, SPLIT→CONCAT으로 비트를 그대로 다시
+    묶으면 버스 한 줄로 그립니다. 입력 포트를 바로 자르는 SPLIT의 비트는 꼬리표 대신 쓰는 페이지마다 포트와 리퍼를 다시 그립니다.
+    출력 포트는 구동하는 곳이 없어도 모두 그립니다 (빨간 '?' 표시, 자체 확인이 입력의 포트 목록과 비교).
+    페이지마다 범례·제목 칸(설계·모듈/인스턴스·소스·페이지 x / y), 3장보다 많으면 맨 앞에 목차 페이지 (180줄마다 한 장).
+  - 범위 좁히기: top(최상위 모듈), instance("u_core/u_alu" 아래만), cone(넷 이름 글롭의 입력·출력 쪽 셀만),
+    depth(계층 단계, cone과 함께면 셀 단계), flatten=true(계층을 펼쳐 한 모듈로).
+  - label_nets=true면 넷 이름을 구동 핀 옆에 한 번 적습니다 (기본은 버스 폭만, 이름은 도형 데이터에).
+  - skew=<rtlna skew --json 결과>: 쌍마다 페이지 하나 — 공통 클록 경로 보라, launch 가지 빨강, capture 가지 파랑,
+    데이터 경로 초록, 갈림점에 주황 동그라미. skew_pairs="3"(|skew| 큰 순서) 또는 "launch->capture, ..." (이름이 맞는 쌍).
+    게이트 넷리스트와 RTL 모두 됩니다 (RTL은 펼쳐서, 클록은 선으로 그림).
+  - 저장 뒤 파일을 다시 읽어 페이지마다 연결이 그린 넷리스트와 같은지 스스로 확인하고, 페이지 목록(담은 것·셀·선·깃발·
+    다른 페이지 연결 수·크기)을 알려 줍니다. 입력에 구동하는 곳이 없는 넷·출력이나 블랙박스가 있으면 '모두 일치' 대신
+    '그림이 불완전합니다 — …개'로 알리고 그림에 빨간 '?' 점선(블랙박스는 주황)으로 표시합니다.
+    cone·depth·스큐 경로처럼 일부만 그리면 경계에서 잘린 넷은 회색 점선 입력·'범위 밖' 꼬리표로 표시합니다.
+  - 안전: 입력 파일, .f 안의 파일·중첩 -f·+incdir+·`include 대상까지 실제 경로로 풀어 VISIO_ALLOWED_DIRS 안인지 확인합니다.
+    .f 안의 $VAR·역따옴표는 풀지 않고 거부, 바이너리 .f·.gz 입력은 거부. top·instance·cone 값이 '-'로 시작하면 거부.
+    rtlna는 셸 없이 `python -I`, 최소 환경 변수, --no-cache, 허용 폴더마다 --allow-root로 실행하고, 사용자 경로는
+    `--` 뒤 절대 경로로, 출력(-o)은 서버가 만든 임시 파일로 받습니다. rtlna는 감시 파일(rtlna_guard.py)을 거쳐 자기 프로세스
+    그룹에서 돌고, 8초(또는 남은 예산)를 넘거나 그룹 전체(자식·손자) 메모리 합이 500 MB를 넘으면 그룹째 끝냅니다 (Linux는
+    RLIMIT_AS도 겁니다). 서버가 SIGKILL로 죽어도 감시가 표준 입력 EOF·부모 번호 변화를 보고 rtlna 그룹을 끝냅니다.
+    상한: view 하나 포트 1500, 문서 전체 포트 4000, 셀 하나 핀 512, 셀 8000, 핀+포트 합 24000 (RTL·게이트 넷리스트 모두),
+    페이지 300장(목차 포함), skew_pairs 이름 200개·skew JSON 20 MB. 저장·자체 확인 안에서도 시간 예산을 봅니다.
+    1 MB 이하 입력은 10초 안에 그리거나 한국어로 멈춘 이유를 알려 줍니다.
+  - 저장은 같은 폴더의 새 임시 파일(이름 예측 불가, O_EXCL)에 쓰고, 그 임시 파일을 다시 읽어 자체 확인한 뒤에만 최종 이름으로
+    냅니다 (확인이 실패하면 예전 파일은 그대로). overwrite=false면 os.link(이미 있으면 실패)로 내보내 호출 도중 생긴 파일도
+    바꾸지 않고, 같은 경로에 대한 동시 호출은 차례로 처리합니다. 실패하면 임시 파일을 지웁니다. 이름·답의 제어 문자는 '?'로.
+    pptx_to_visio도 300장까지만 옮깁니다 (넘으면 경고).
 - pptx_to_visio: PowerPoint 슬라이드에 그린 도형 → .vsdx (슬라이드 하나 = 페이지 하나)
   - 위치·크기·회전·뒤집기·채움·선(굵기·점선·화살표)·글자, 기본 도형 약 40종과 자유형(custGeom) 경로, 그림, 그룹(풀어서)
   - 도형에 붙은 연결선은 Visio에서도 같은 자리에 붙입니다. 표·차트·SmartArt는 건너뛰고 경고로 알려줍니다.
-- preview_visio: 페이지를 PNG로 렌더링 (visio-viewer와 같은 규칙 — 마스터·스타일 상속, 호·타원호, 점선, 화살표, 글자 줄바꿈·정렬, 배경 페이지, 그림). Visio 화면과 완전히 같지는 않음
+- preview_visio: 페이지를 PNG로 간이 렌더링 (만든 결과를 눈으로 확인용, Visio 화면과 완전히 같지는 않음)
 - view_visio: .vsdx를 visio-viewer(브라우저 뷰어)로 연다. 파일을 끼워 넣은 <이름>.html을 같은 폴더에 만들고 기본 브라우저로 띄움
   - 같은 이름 html이 이미 있고 이 서버가 만든 것(`<meta name="generator" content="visio-mcp">` 표시)이 아니면 덮어쓰지 않고 <이름>.visio-view.html에 씀 (결과에 실제 파일 경로가 나옴). 열 수 없는 vsdx면 html을 만들지 않음
   - 뷰어 페이지는 열 때 Google Fonts(fonts.googleapis.com)에서 글꼴을 불러옴 (vsdx 내용은 보내지 않음)
@@ -118,9 +156,12 @@ Windows:
   (vsdx 패키지의 media.vsdx)를 틀로 쓰고 Visio의 동적 연결선 마스터를 쓰지만, 처음 몇 개는 Visio에서 열어 확인해 주세요.
   Visio가 없으면 [visio-viewer](../visio-viewer/)로 볼 수 있습니다.
 - Visio가 파일을 열면서 연결선 경로를 다시 정리할 수 있습니다 (연결 관계는 그대로).
-- Verilog는 구조적 넷리스트만: `assign y = x;` 외의 식, always 블록, 묶음 연결 `{a,b}`는 그리지 않고 경고합니다.
-  핀 이름 없이 순서로 연결한 셀은 P1, P2…로 그립니다.
-- 큰 회로(수십 개 이상)는 페이지가 커지고 선이 많아집니다 — 모듈별로 나눠 그리는 것을 권장합니다.
+- engine="netlist"(예전 파서)는 구조적 넷리스트만: `assign y = x;` 외의 식, always 블록은 그리지 않고 경고합니다.
+  RTL은 engine="auto"/"rtl"로 rtlna가 읽습니다. 핀 이름 없이 순서로 연결한 셀은 P1, P2…로 그립니다.
+- 셀이 아주 많은 회로(수천 개)는 페이지가 많아집니다 — instance·cone·depth로 좁혀 보는 것을 권장합니다.
+  한 번에 다루는 셀은 8000개, 포트는 view당 1500개, 셀 하나의 핀은 512개, 핀 전체 60000개, 페이지는 300장,
+  스큐 강조 쌍은 30개(같은 쌍은 한 번), 버스 폭은 65536비트까지입니다.
+- 페이지 나누기는 그려 본 크기로 정하므로 아주 넓은 셀 하나(핀 수백 개)는 22×17 in을 넘을 수 있습니다 (결과에 표시).
 - PPTX: 회전된 그룹은 회전 없이 풀고, 그라데이션은 첫 색으로, 곡선 연결선은 직각 꺾은선으로 옮깁니다.
 
 ## 토큰 절약 요령

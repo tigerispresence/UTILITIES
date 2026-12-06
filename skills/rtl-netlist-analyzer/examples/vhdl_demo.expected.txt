@@ -1,0 +1,62 @@
+# Expected results for vhdl_demo.vhd (hand-checked: 8 counter + 2x4 leaf + 2 sync = 18 flops)
+
+$ rtlna summary vhdl_demo.vhd
+Design summary
+==============
+top                    vhdl_demo
+files                  1
+modules_parsed         2
+hier_instances         2
+leaf_cells             18
+nets                   30
+inputs                 12
+outputs                17
+liberty_cells          0
+sdc                    False
+unclocked_registers    0
+comb_loop_nets         0
+undriven_nets          0
+warnings               0
+cell kinds             flop=18
+cell info from         rtl=18
+registers              flop=18
+clocks                 clk_a, clk_b
+
+$ rtlna clocks --sinks vhdl_demo.vhd
+Clocks (latency in delay-model units; stages = cells from clock root)
+clock  kind  source  period  master  sinks  ICG  mux  inv  minStg  maxStg  minLat  maxLat  skew
+-----  ----  ------  ------  ------  -----  ---  ---  ---  ------  ------  ------  ------  ----
+clk_a  auto  clk_a   -       -       16     0    0    0    0       0       0       0       0   
+clk_b  auto  clk_b   -       -       2      0    0    0    0       0       0       0       0   
+
+clk_a: stage histogram {0: 16}; leaf drivers 0 (max fanout 0); reconvergent nets 0
+
+clk_b: stage histogram {0: 2}; leaf drivers 0 (max fanout 0); reconvergent nets 0
+
+Sinks
+clock  register       kind  stages  latency  edge  path
+-----  -------------  ----  ------  -------  ----  ----
+clk_a  cnt_reg[7]     flop  0       0        rise      
+clk_a  cnt_reg[6]     flop  0       0        rise      
+clk_a  cnt_reg[5]     flop  0       0        rise      
+clk_a  cnt_reg[4]     flop  0       0        rise      
+clk_a  cnt_reg[3]     flop  0       0        rise      
+clk_a  cnt_reg[2]     flop  0       0        rise      
+clk_a  cnt_reg[1]     flop  0       0        rise      
+clk_a  cnt_reg[0]     flop  0       0        rise      
+clk_a  u_lo/q_reg[3]  flop  0       0        rise      
+clk_a  u_lo/q_reg[2]  flop  0       0        rise      
+clk_a  u_lo/q_reg[1]  flop  0       0        rise      
+clk_a  u_lo/q_reg[0]  flop  0       0        rise      
+clk_a  u_hi/q_reg[3]  flop  0       0        rise      
+clk_a  u_hi/q_reg[2]  flop  0       0        rise      
+clk_a  u_hi/q_reg[1]  flop  0       0        rise      
+clk_a  u_hi/q_reg[0]  flop  0       0        rise      
+clk_b  meta_reg       flop  0       0        rise      
+clk_b  sync_reg       flop  0       0        rise      
+
+$ rtlna cdc vhdl_demo.vhd
+Clock-domain crossings (capture registers fed from unrelated / async clocks)
+capture reg  Cclk   src clks  #src  lvls  status    sync chain         constraints
+-----------  -----  --------  ----  ----  --------  -----------------  -----------
+meta_reg     clk_b  clk_a     1     0     SYNC-2FF  meta_reg,sync_reg             

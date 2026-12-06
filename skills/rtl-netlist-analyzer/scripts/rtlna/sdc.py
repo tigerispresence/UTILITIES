@@ -8,6 +8,117 @@ import re
 from collections import defaultdict
 
 
+
+MAX_VAR_CHARS = 1 << 20        # Tcl variable / substituted string budget
+_ARITH_TOK = re.compile(r'\s*(?:(\d+\.\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+|\d+)|(\*\*|[-+*/%()]))')
+
+
+class ExprError(ValueError):
+    """`expr` could not be evaluated (reported as a WARN like any other evaluation failure)."""
+
+
+def arith_eval(text):
+    """Tcl `expr` subset without eval(): numbers, + - * / % ** ( ) and unary +/-.  Integer results are
+    limited to 4096 bits and exponents to 4096, so a hostile `9**9**9**9` fails fast."""
+    toks = []
+    pos, n = 0, len(text)
+    while pos < n:
+        m = _ARITH_TOK.match(text, pos)
+        if not m or m.end() == pos:
+            if text[pos:].strip() == '':
+                break
+            raise TclError('unsupported expr: %s' % text[:80])
+        num, op = m.group(1), m.group(2)
+        toks.append(('n', float(num) if any(c in num for c in '.eE') else int(num)) if num is not None else ('o', op))
+        pos = m.end()
+        if len(toks) > 100000:
+            raise ExprError('expr too long')
+    p = [0]
+
+    def chk(v):
+        if isinstance(v, int) and v.bit_length() > 4096:
+            raise ExprError('expr result too large')
+        if isinstance(v, float) and v != v:
+            raise ExprError('expr result is not a number')
+        return v
+
+    def peek():
+        return toks[p[0]] if p[0] < len(toks) else (None, None)
+
+    def primary(depth):
+        if depth > 200:
+            raise ExprError('expr nested too deeply')
+        k, v = peek()
+        if k == 'n':
+            p[0] += 1
+            return v
+        if v in ('-', '+'):
+            p[0] += 1
+            x = unary_pow(depth + 1)
+            return -x if v == '-' else x
+        if v == '(':
+            p[0] += 1
+            x = add(depth + 1)
+            if peek()[1] != ')':
+                raise ExprError('expr: missing )')
+            p[0] += 1
+            return x
+        raise ExprError('expr: unexpected %r' % (v,))
+
+    def unary_pow(depth):
+        base = primary(depth)
+        if peek()[1] == '**':
+            p[0] += 1
+            e = unary_pow(depth + 1)              # right associative
+            if abs(e) > 4096:
+                raise ExprError('expr: exponent too large (%s)' % e)
+            try:
+                if isinstance(base, int) and isinstance(e, int) and e >= 0 and \
+                        abs(base).bit_length() * e > 4096:
+                    raise ExprError('expr result too large')
+                return chk(base ** e)
+            except (OverflowError, ZeroDivisionError) as x:
+                raise ExprError(str(x))
+        return base
+
+    def mul(depth):
+        x = unary_pow(depth)
+        while peek()[1] in ('*', '/', '%'):
+            op = peek()[1]
+            p[0] += 1
+            y = unary_pow(depth)
+            try:
+                if op == '*':
+                    if isinstance(x, int) and isinstance(y, int) and x.bit_length() + y.bit_length() > 4096:
+                        raise ExprError('expr result too large')
+                    x = x * y
+                elif op == '/':
+                    x = x / y
+                else:
+                    x = x % y
+            except (ZeroDivisionError, OverflowError) as e:
+                raise ExprError(str(e))
+            x = chk(x)
+        return x
+
+    def add(depth):
+        x = mul(depth)
+        while peek()[1] in ('+', '-'):
+            op = peek()[1]
+            p[0] += 1
+            y = mul(depth)
+            x = chk(x + y if op == '+' else x - y)
+        return x
+
+    if not toks:
+        raise TclError('empty expr')
+    v = add(0)
+    if p[0] != len(toks):
+        raise TclError('unsupported expr: %s' % text[:80])
+    if isinstance(v, float) and (v in (float('inf'), float('-inf'))):
+        raise ExprError('expr result too large')
+    return v
+
 class ObjList(list):
     pass
 
@@ -78,28 +189,152 @@ class SDC:
 
 # --------------------------------------------------------------------------- pattern utils
 
-def glob_rx(pat, hier=False, nocase=False, regexp=False):
-    if regexp:
-        body = pat
-    else:
-        out = []
-        i = 0
-        while i < len(pat):
-            c = pat[i]
-            if c == '\\' and i + 1 < len(pat):
-                out.append(re.escape(pat[i + 1]))
-                i += 2
-                continue
-            if c == '*':
-                out.append('[^/]*')
-            elif c == '?':
-                out.append('[^/]')
-            else:
-                out.append(re.escape(c))
+MAX_REGEX_LEN = 256          # -regexp pattern length
+MAX_REGEX_QUANT = 3          # variable quantifiers (* + ? {m,n} {m,}) in one -regexp pattern
+MAX_REGEX_SUBJECT = 512      # names longer than this are not tried against a -regexp pattern
+_QUANT = set('*+?{')
+
+
+def _regex_guard(pat):
+    """Reject -regexp / =~ patterns that can backtrack exponentially (a deadline cannot interrupt re)."""
+    if len(pat) > MAX_REGEX_LEN:
+        raise TclError('-regexp pattern longer than %d characters' % MAX_REGEX_LEN)
+    if re.search(r'\\[1-9]|\(\?[=!<]|\(\?P=|\\g<', pat):
+        raise TclError('-regexp pattern with a back-reference or look-around is not supported')
+    stack = [[False, False]]          # per group: contains a quantifier, contains an alternation
+    nq = 0
+    i, n = 0, len(pat)
+    in_class = False
+    while i < n:
+        c = pat[i]
+        if c == '\\':
+            i += 2
+            continue
+        if in_class:
+            in_class = c != ']'
             i += 1
-        body = ''.join(out)
-    pre = '(?:^|.*/)' if hier else '^'
-    return re.compile(pre + body + '$', re.I if nocase else 0)
+            continue
+        if c == '[':
+            in_class = True
+        elif c == '(':
+            stack.append([False, False])
+        elif c == ')' and len(stack) > 1:
+            q, alt = stack.pop()
+            if i + 1 < n and pat[i + 1] in _QUANT and (q or alt):
+                raise TclError('-regexp pattern with a nested quantifier (e.g. (a+)+ or (a|aa)*) is not supported')
+            if q:
+                stack[-1][0] = True
+        elif c == '|':
+            stack[-1][1] = True
+        elif c in _QUANT:
+            if c == '?' and i > 0 and pat[i - 1] in '*+?}(':       # lazy marker or (?: group syntax
+                i += 1                                  # lazy / possessive marker, not a quantifier
+                continue
+            stack[-1][0] = True
+            m = re.match(r'\{(\d*)(,?)(\d*)\}', pat[i:i + 24]) if c == '{' else None
+            if c in '*+?' or (m and (m.group(2) and m.group(1) != m.group(3))):
+                nq += 1                                 # variable-length repetition: a backtracking point
+        i += 1
+    if nq > MAX_REGEX_QUANT:
+        raise TclError('-regexp pattern with more than %d variable quantifiers (* + ? {m,n}) is not supported'
+                       % MAX_REGEX_QUANT)
+
+
+def _glob_tokens(pat):
+    out = []
+    i = 0
+    while i < len(pat):
+        c = pat[i]
+        if c == '\\' and i + 1 < len(pat):
+            out.append(('c', pat[i + 1]))
+            i += 2
+            continue
+        out.append(('*',) if c == '*' else ('?',) if c == '?' else ('c', c))
+        i += 1
+    return out
+
+
+def _seg_match(p, s, nocase):
+    """Wildcard match of one '/'-free segment: two pointers, back to the last '*' (O(len(p) * len(s)))."""
+    i = j = 0
+    star, mark = -1, 0
+    while j < len(s):
+        if i < len(p) and p[i][0] == '*':
+            star, mark = i, j
+            i += 1
+        elif i < len(p) and (p[i][0] == '?' or p[i][1] == s[j] or
+                             (nocase and p[i][1].lower() == s[j].lower())):
+            i += 1
+            j += 1
+        elif star >= 0:
+            WORK[0] += i - star
+            if WORK[0] & ~0xFFFF != (WORK[0] - i + star) & ~0xFFFF:
+                from .vparse import check_deadline
+                check_deadline('matching SDC patterns')     # cooperative stop (no SIGALRM needed)
+            i = star + 1
+            mark += 1
+            j = mark
+        else:
+            return False
+    while i < len(p) and p[i][0] == '*':
+        i += 1
+    return i == len(p)
+
+
+class _Glob:
+    """Compiled glob (`*` and `?` do not match `/`) with the .match(name) interface of a regex."""
+    __slots__ = ('segs', 'hier', 'nocase')
+
+    def __init__(self, pat, hier, nocase):
+        toks = _glob_tokens(pat)
+        segs, cur = [], []
+        for t in toks:
+            if t == ('c', '/'):
+                segs.append(cur)
+                cur = []
+            else:
+                cur.append(t)
+        segs.append(cur)
+        self.segs, self.hier, self.nocase = segs, hier, nocase
+
+    def match(self, name):
+        WORK[0] += len(name) + 1
+        if not WORK[0] & 0xFFFF:
+            from .vparse import check_deadline
+            check_deadline('matching SDC patterns')
+        parts = name.split('/')
+        k = len(self.segs)
+        starts = range(len(parts) - k + 1) if self.hier else (0,)
+        for st in starts:
+            if len(parts) - st != k:
+                continue
+            if all(_seg_match(p, q, self.nocase) for p, q in zip(self.segs, parts[st:])):
+                return True
+        return False
+
+
+class _Regex:
+    __slots__ = ('rx',)
+
+    def __init__(self, pat, hier, nocase):
+        _regex_guard(pat)
+        try:
+            self.rx = re.compile(('(?:^|.*/)' if hier else '^') + '(?:' + pat + ')$', re.I if nocase else 0)
+        except re.error as e:
+            raise TclError('bad -regexp pattern: %s' % e)
+
+    def match(self, name):
+        WORK[0] += len(name) + 1
+        if len(name) > MAX_REGEX_SUBJECT:
+            return False
+        return bool(self.rx.match(name))
+
+
+WORK = [0]           # characters compared by SDC pattern matching in this run (deadline check cadence)
+
+
+def glob_rx(pat, hier=False, nocase=False, regexp=False):
+    return _Regex(pat, hier, nocase) if regexp else _Glob(pat, hier, nocase)
 
 
 def is_pattern(s):
@@ -121,6 +356,20 @@ class Resolver:
         self.hier_names = [h for h, _ in nl.design.hier]
         self.hier_set = set(self.hier_names)
         self.net_alias_names = None
+        mods = getattr(getattr(nl, 'design', None), 'modules', {}) or {}
+        self.vhdl = any(getattr(m, 'lang', '') == 'vhdl' for m in mods.values())
+
+    def _bus_index(self):
+        """bus base name -> net ids of its bits (`name[3]` etc.), built once."""
+        bi = getattr(self, '_bi', None)
+        if bi is None:
+            bi = self._bi = {}
+            for n, i in self.nl.alias.items():
+                if n.endswith(']'):
+                    k = n.rfind('[')
+                    if k > 0 and '/' not in n[k:]:
+                        bi.setdefault(n[:k], []).append(i)
+        return bi
 
     # -- object families
     def ports(self, pats, hier=False, nocase=False, regexp=False):
@@ -133,6 +382,8 @@ class Resolver:
                 if p in self.port_dir:
                     out.append(('port', p))
                     continue
+                if not nocase:
+                    continue                      # a plain name that is not a port
             rx = glob_rx(p, False, nocase, regexp)
             for name, bits in self.port_bits.items():
                 if rx.match(name):
@@ -156,6 +407,8 @@ class Resolver:
                 if q in nl.cell_index:
                     out.append(('cell', q))
                     continue
+                if not nocase and '\\' not in p:
+                    continue                      # a plain name that is not a cell: nothing to scan for
             rx = glob_rx(p, hier, nocase, regexp)
             out += [('cell', n) for n in self.cell_names if rx.match(n)]
             out += [('hcell', n) for n in self.hier_names if rx.match(n)]
@@ -198,8 +451,11 @@ class Resolver:
                 if nid is not None:
                     out.append(('net', nid))
                     continue
-                rx = glob_rx(p + '[*]', False, nocase)          # bus name
-                out += [('net', i) for n, i in nl.alias.items() if rx.match(n)]
+                if nocase:
+                    rx = glob_rx(p + '[*]', False, nocase)      # bus name
+                    out += [('net', i) for n, i in nl.alias.items() if rx.match(n)]
+                else:
+                    out += [('net', i) for i in self._bus_index().get(p.replace('\\', ''), ())]
                 continue
             rx = glob_rx(p, hier, nocase, regexp)
             out += [('net', i) for n, i in nl.alias.items() if rx.match(n)]
@@ -346,6 +602,9 @@ class TclError(Exception):
     pass
 
 
+_END = object()
+
+
 def split_commands(text):
     """Yield (list of (kind, text) words, line)."""
     i = 0
@@ -469,6 +728,35 @@ def split_commands_list(s):
             i = j
 
 
+MAX_LIST = 200000              # elements of one Tcl list value (list / concat / substituted collections)
+MAX_SUBST_DEPTH = 200          # nesting of [command] and $var(index) substitution
+_VAR_RX = re.compile(r'\$(?:\{([^}]*)\}|(\w+)(?:\(([^)]*)\))?)')
+
+
+class TList(list):
+    """A Tcl list value that knows its total number of leaf elements (nested lists share structure)."""
+    __slots__ = ('n',)
+
+
+def _leaves(v):
+    if isinstance(v, TList):
+        return v.n
+    if isinstance(v, list):
+        return sum(_leaves(x) if isinstance(x, TList) else 1 for x in v) if len(v) < 4096 else len(v)
+    return 1
+
+
+def _tlist(items):
+    n = 0
+    for x in items:
+        n += _leaves(x) if isinstance(x, list) else 1
+        if n > MAX_LIST:
+            raise TclError('list value too large (more than %d elements)' % MAX_LIST)
+    t = TList(items)
+    t.n = n
+    return t
+
+
 class SDCReader:
     def __init__(self, nl, warn=None):
         self.nl = nl
@@ -478,16 +766,31 @@ class SDCReader:
         self.warn = warn or (lambda m: None)
         self.cur_line = 0
         self.cur_text = ''
+        self._depth = 0
+        self.work = 0                 # objects matched / stored by SDC commands in this run
+        self.max_work = max(1000000, 10 * (len(nl.cells) + nl.N))
+        self.stopped = False
+
+    def charge(self, n):
+        self.work += n
+        if self.work > self.max_work:
+            self.stopped = True
+            raise TclError('SDC work budget exceeded: the commands so far matched or stored more than %d objects '
+                           '(10 x the design size); the rest of the SDC is ignored' % self.max_work)
 
     # -- evaluation
     def read(self, path):
-        with open(path, errors='replace') as f:
-            text = f.read()
+        from .vparse import read_text
+        text = read_text(path, limit=64 << 20)
         self.run(text)
         return self.sdc
 
     def run(self, text):
+        from .vparse import check_deadline
         for words, line in split_commands(text):
+            check_deadline('reading the SDC')
+            if self.stopped:
+                break
             self.cur_line = line
             self.cur_text = ' '.join(w for _, w in words)[:200]
             try:
@@ -499,17 +802,25 @@ class SDCReader:
         return self.sdc
 
     def subst(self, s):
+        self._depth += 1
+        try:
+            if self._depth > MAX_SUBST_DEPTH:
+                raise TclError('command / variable substitution nested more than %d levels' % MAX_SUBST_DEPTH)
+            return self._subst(s)
+        finally:
+            self._depth -= 1
+
+    def _subst(self, s):
         parts = []
         i = 0
         n = len(s)
-        whole = None
         while i < n:
             c = s[i]
             if c == '\\' and i + 1 < n:
                 parts.append(s[i + 1])
                 i += 2
             elif c == '$':
-                m = re.match(r'\$(?:\{([^}]*)\}|(\w+)(?:\(([^)]*)\))?)', s[i:])
+                m = _VAR_RX.match(s, i)
                 if not m:
                     parts.append(c)
                     i += 1
@@ -518,9 +829,9 @@ class SDCReader:
                 if m.group(3) is not None:
                     name = '%s(%s)' % (name, self.subst(m.group(3)))
                 if name not in self.vars:
-                    raise TclError('undefined variable $%s' % name)
+                    raise TclError('undefined variable $%s' % name[:60])
                 parts.append(self.vars[name])
-                i += m.end()
+                i = m.end()
             elif c == '[':
                 d = 0
                 j = i
@@ -530,6 +841,8 @@ class SDCReader:
                         continue
                     if s[j] == '[':
                         d += 1
+                        if d + self._depth > MAX_SUBST_DEPTH:
+                            raise TclError('command substitution nested more than %d levels' % MAX_SUBST_DEPTH)
                     elif s[j] == ']':
                         d -= 1
                         if d == 0:
@@ -550,18 +863,58 @@ class SDCReader:
                 i = j
         if len(parts) == 1 and not isinstance(parts[0], str):
             return parts[0]
-        return ''.join(self.to_str(p) for p in parts)
+        out, tot = [], 0
+        for p in parts:
+            t = self.to_str(p)
+            tot += len(t)
+            if tot > MAX_VAR_CHARS:
+                raise TclError('substituted text longer than %d characters' % MAX_VAR_CHARS)
+            out.append(t)
+        return ''.join(out)
 
     def to_str(self, v):
+        """Text of a value; at most MAX_VAR_CHARS characters (lists share structure, so they are walked with a
+        running count instead of being expanded first)."""
         if v is None:
             return ''
-        if isinstance(v, ObjList):
-            return ' '.join(self.r.describe(o) for o in v)
-        if isinstance(v, list):
-            return ' '.join(self.to_str(x) for x in v)
-        return str(v)
+        if not isinstance(v, list):
+            return str(v)
+        out, tot = [], 0
+        stack = [iter([v])]
+        while stack:
+            x = next(stack[-1], _END)
+            if x is _END:
+                stack.pop()
+                continue
+            if isinstance(x, ObjList):
+                for o in x:
+                    t = self.r.describe(o)
+                    tot += len(t) + 1
+                    if tot > MAX_VAR_CHARS:
+                        raise TclError('value longer than %d characters' % MAX_VAR_CHARS)
+                    out.append(t)
+            elif isinstance(x, list):
+                if len(stack) > MAX_SUBST_DEPTH:
+                    raise TclError('list nested more than %d levels' % MAX_SUBST_DEPTH)
+                stack.append(iter(x))
+            else:
+                t = str(x)
+                tot += len(t) + 1
+                if tot > MAX_VAR_CHARS:
+                    raise TclError('value longer than %d characters' % MAX_VAR_CHARS)
+                out.append(t)
+        return ' '.join(out)
 
     def eval_script(self, text):
+        self._depth += 1
+        try:
+            if self._depth > MAX_SUBST_DEPTH:
+                raise TclError('command substitution nested more than %d levels' % MAX_SUBST_DEPTH)
+            return self._eval_script(text)
+        finally:
+            self._depth -= 1
+
+    def _eval_script(self, text):
         res = None
         cmds = list(split_commands(text))
         if len(cmds) == 1 and cmds[0][0] and cmds[0][0][0][0] == 'bare':
@@ -582,7 +935,10 @@ class SDCReader:
             else:
                 vals.append(self.subst(w))
         name = vals[0] if isinstance(vals[0], str) else ''
-        return self.dispatch(name, vals[1:])
+        res = self.dispatch(name, vals[1:])
+        if isinstance(res, list):
+            self.charge(_leaves(res))
+        return res
 
     def known_commands(self):
         return _COMMANDS
@@ -617,6 +973,8 @@ class SDCReader:
         if isinstance(v, ObjList):
             return [self.r.describe(o) for o in v]
         if isinstance(v, list):
+            if _leaves(v) > MAX_LIST:
+                raise TclError('list value too large (more than %d elements)' % MAX_LIST)
             out = []
             for x in v:
                 out += self.strings(x)
@@ -649,7 +1007,14 @@ class SDCReader:
                 if found:
                     break
             if not found:
-                self.sdc.note('ERROR', self.cur_line, 'object "%s" not found in design' % name)
+                self._missing = getattr(self, '_missing', {})
+                k = self._missing.get(self.cur_line, 0) + 1
+                self._missing[self.cur_line] = k
+                if k <= 20:
+                    self.sdc.note('ERROR', self.cur_line, 'object "%s" not found in design' % name[:200])
+                elif k == 21:
+                    self.sdc.note('ERROR', self.cur_line, 'more objects not found on this line (not listed)')
+            self.charge(len(found) + 1)
             out += found
         return out
 
@@ -723,6 +1088,8 @@ class SDCReader:
                 res += self._reg_objs(r, which)
             return res
         if cmd == 'set':
+            if len(args) >= 2 and isinstance(args[1], str) and len(args[1]) > MAX_VAR_CHARS:
+                raise TclError('set %s: value longer than %d characters' % (self.to_str(args[0])[:40], MAX_VAR_CHARS))
             if len(args) >= 2:
                 self.vars[self.to_str(args[0])] = args[1]
                 return args[1]
@@ -734,17 +1101,20 @@ class SDCReader:
         if cmd == 'expr':
             e = ' '.join(self.to_str(a) for a in args)
             e = self.subst(e) if '$' in e or '[' in e else e
-            if not re.fullmatch(r'[\d\s.+\-*/()eE%]+', str(e)):
-                raise TclError('unsupported expr: %s' % e)
-            v = eval(str(e), {'__builtins__': {}}, {})
+            v = arith_eval(str(e))
             return str(int(v)) if float(v).is_integer() else str(v)
         if cmd == 'list':
-            return list(args)
+            return _tlist(list(args))
         if cmd in ('concat',):
+            n = sum(_leaves(a) if isinstance(a, list) else 1 for a in args)
+            if n > MAX_LIST:
+                raise TclError('list value too large (more than %d elements)' % MAX_LIST)
             out = []
             for a in args:
                 out += tcl_list(a) if isinstance(a, str) else list(a)
-            return out
+                if len(out) > MAX_LIST:
+                    raise TclError('list value too large (more than %d elements)' % MAX_LIST)
+            return _tlist(out)
         if cmd == 'remove_from_collection':
             o, pos = self.opts(cmd, args)
             if len(pos) >= 2:
@@ -1001,3 +1371,26 @@ def _num(v):
         return float(v if isinstance(v, str) else v[0] if isinstance(v, list) and v else v)
     except (TypeError, ValueError):
         return None
+
+
+def _nocase_fallback(fn):
+    """VHDL identifiers are case-insensitive and stored in lower case: when the design contains VHDL and a
+    pattern finds nothing, retry it case-insensitively (and lower-cased, for exact hierarchical-pin lookups)."""
+    def wrapper(self, pats, hier=False, nocase=False, regexp=False):
+        if not self.vhdl or nocase:
+            return fn(self, pats, hier, nocase, regexp)
+        out = ObjList()
+        for p in pats:
+            r = fn(self, [p], hier, False, regexp)
+            if not r:
+                r = fn(self, [p], hier, True, regexp)
+            if not r and p != p.lower():
+                r = fn(self, [p.lower()], hier, True, regexp)
+            out += r
+        return _dedup(out)
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
+for _m in ('ports', 'cells', 'pins', 'nets'):
+    setattr(Resolver, _m, _nocase_fallback(getattr(Resolver, _m)))

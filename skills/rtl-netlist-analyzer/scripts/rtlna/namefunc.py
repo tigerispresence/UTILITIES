@@ -6,6 +6,8 @@ and sky130 inverted-input names (a2bb2oi, a21boi, nand2b: pins ending in _N are 
 Returns (Liberty-syntax expression, confidence) where confidence is 'name' (industry convention)
 or 'guess' (varies between libraries - confirm with the .lib). Keep in sync with visio-mcp/cellfunc.py.
 """
+from __future__ import annotations
+
 import re
 
 

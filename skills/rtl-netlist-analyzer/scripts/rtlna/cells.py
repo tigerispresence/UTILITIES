@@ -198,8 +198,13 @@ class CellLibrary:
         self.delay_globs = []
         self.default_delay = 1.0
         if cellmap_path:
-            with open(cellmap_path) as f:
-                cm = json.load(f)
+            try:
+                with open(cellmap_path) as f:
+                    cm = json.load(f)
+                if not isinstance(cm, dict):
+                    raise ValueError('top level is not an object')
+            except (ValueError, UnicodeError) as e:
+                raise SystemExit('--cellmap %s: not a cell map JSON file (%s)' % (cellmap_path, str(e)[:80]))
             for k, v in cm.get('cells', {}).items():
                 if any(c in k for c in '*?['):
                     self.user_globs.append((k, v))

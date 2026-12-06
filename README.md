@@ -12,7 +12,7 @@ OCR(한국어·영어)은 OS에 맞는 엔진을 자동으로 고른다: macOS V
 | [pdf-mcp](pdf-mcp/) | `list_pdf` · `pdf_outline` · `read_pdf` · `ocr_pdf` · `search_pdf` · `diff_pdf` · `extract_pdf_images` |
 | [docx-mcp](docx-mcp/) | `list_docx` · `docx_outline` · `read_docx` · `search_docx` · `docx_review` · `diff_docx` · `ocr_docx` |
 | [excel-mcp](excel-mcp/) | `list_excel` · `excel_outline` · `read_sheet` · `sheet_stats` · `query_sheet` · `search_excel` · `diff_excel` · `ocr_excel` |
-| [visio-mcp](visio-mcp/) | `list_visio` · `visio_outline` · `read_visio` · `search_visio` · `diff_visio` · `ocr_visio` · 만들기: `create_visio_schematic`(넷리스트 → 회로도) · `pptx_to_visio` · `preview_visio` |
+| [visio-mcp](visio-mcp/) | `list_visio` · `visio_outline` · `read_visio` · `search_visio` · `diff_visio` · `ocr_visio` · 만들기: `create_visio_schematic`(RTL·VHDL·넷리스트 → 회로도) · `pptx_to_visio` · `preview_visio` |
 
 설치와 등록 방법은 각 폴더의 `SETUP.md` 참고.
 
@@ -26,4 +26,4 @@ OCR(한국어·영어)은 OS에 맞는 엔진을 자동으로 고른다: macOS V
 
 | 폴더 | 내용 |
 |---|---|
-| [rtl-netlist-analyzer](skills/rtl-netlist-analyzer/) | Verilog RTL·게이트 넷리스트(+Liberty, SDC)의 구조적 타이밍 분석: 클록 트리와 skew, 데이터패스 깊이, SDC 제약이 걸리는 경로, CDC·동기화기 검사. 순수 Python, EDA 툴 불필요. 설치는 `INSTALL.md` 참고 |
+| [rtl-netlist-analyzer](skills/rtl-netlist-analyzer/) | Verilog·SystemVerilog·VHDL RTL·게이트 넷리스트(+Liberty, SDC)의 구조적 타이밍 분석: 클록 트리와 skew, 데이터패스 깊이, SDC 제약이 걸리는 경로, CDC·동기화기·리셋 검사, 회로도 JSON 내보내기. 순수 Python, EDA 툴 불필요. 설치는 `INSTALL.md` 참고 |
