@@ -985,29 +985,83 @@ def _launch(path: Path) -> None:
                      start_new_session=True)
 
 
+VIEWER_MARK = '<meta name="generator" content="visio-mcp">'
+VIEWER_MARK_SCAN = 4096  # 표시는 <head> 바로 뒤에 넣으므로 앞부분만 본다
+VIEWER_MAX_TRIES = 20
+
+
+def _is_our_viewer(path: Path) -> bool:
+    """이 서버가 만든 뷰어 페이지(generator 표시가 있는 일반 파일)인지. 심볼릭 링크·폴더·읽기 실패는 '아님'."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(VIEWER_MARK_SCAN)
+        return VIEWER_MARK.encode("ascii") in head
+    except OSError:
+        return False
+
+
+def _viewer_target(vsdx: Path) -> tuple[Path | None, list[Path]]:
+    """뷰어 html을 쓸 자리. <이름>.html이 없거나 이 서버가 만든 것이면 그 자리,
+    아니면 <이름>.visio-view.html, <이름>.visio-view-2.html … 중 비었거나 우리 것인 첫 자리.
+    (쓸 자리, 건드리지 않고 비켜 간 기존 파일들)을 돌려준다."""
+    names = [vsdx.with_suffix(".html"), vsdx.with_name(vsdx.stem + ".visio-view.html")]
+    names += [vsdx.with_name(f"{vsdx.stem}.visio-view-{k}.html") for k in range(2, VIEWER_MAX_TRIES)]
+    skipped: list[Path] = []
+    for cand in names:
+        if not os.path.lexists(cand) or _is_our_viewer(cand):
+            return cand, skipped
+        skipped.append(cand)
+    return None, skipped
+
+
 def _open_in_viewer(vsdx: Path, launch: bool = True) -> str:
-    """vsdx를 visio-viewer HTML에 넣은 <이름>.html을 옆에 만들고 브라우저로 연다. 결과 한 줄을 돌려준다."""
+    """vsdx를 visio-viewer HTML에 넣은 뷰어 페이지를 옆에 만들고 브라우저로 연다. 결과 한 줄을 돌려준다.
+    사용자가 만든 html은 덮어쓰지 않는다: 이 서버가 만든 페이지(generator 표시)만 다시 쓰고,
+    그 밖의 같은 이름 파일이 있으면 <이름>.visio-view.html 같은 겹치지 않는 이름에 쓴다."""
     import base64
     import html as _html
+    import tempfile
     viewer = _viewer_html()
     if viewer is None:
         return "뷰어: visio-viewer/index.html을 찾지 못했습니다 (VISIO_VIEWER_HTML로 경로 지정 가능)."
     page = viewer.read_text(encoding="utf-8")
-    data = base64.b64encode(vsdx.read_bytes()).decode("ascii")
-    block = (f'<script id="vsdx-data" type="application/octet-stream" data-name="{_html.escape(vsdx.name)}">'
-             + "\n".join(data[i:i + 120] for i in range(0, len(data), 120)) + "</script>\n")
     idx = page.rfind("<script>")
     if idx < 0 or 'getElementById(\'vsdx-data\')' not in page:
         return "뷰어: 이 버전의 visio-viewer는 파일 끼워 넣기를 지원하지 않습니다. 뷰어를 최신으로 바꿔 주세요."
-    out = vsdx.with_suffix(".html")
-    out.write_text(page[:idx] + block + page[idx:], encoding="utf-8")
+    data = base64.b64encode(vsdx.read_bytes()).decode("ascii")
+    block = (f'<script id="vsdx-data" type="application/octet-stream" data-name="{_html.escape(vsdx.name)}">'
+             + "\n".join(data[i:i + 120] for i in range(0, len(data), 120)) + "</script>\n")
+    body = page[:idx] + block + page[idx:]
+    head = re.search(r"<head[^>]*>", body[:VIEWER_MARK_SCAN // 2], re.I)
+    at = head.end() if head else 0
+    body = body[:at] + "\n" + VIEWER_MARK + body[at:]
+    out, skipped = _viewer_target(vsdx)
+    if out is None:
+        return (f"뷰어: 같은 이름의 html이 이미 있어 만들지 않았습니다 ({', '.join(p.name for p in skipped[:3])} 등). "
+                "기존 파일은 그대로 두었습니다.")
+    fd, tmp = tempfile.mkstemp(prefix=".visio-view-", suffix=".tmp", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(tmp, 0o644)  # mkstemp는 0600 — 예전 write_text와 같은 권한으로
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    note = (f" (기존 {', '.join(p.name for p in skipped[:3])}은(는) 사용자 파일이라 그대로 두고 다른 이름으로 만들었습니다)"
+            if skipped else "")
     if not launch:
-        return f"뷰어: {out}"
+        return f"뷰어: {out}{note}"
     try:
         _launch(out)
-        return f"뷰어: {out} (브라우저에서 열었습니다)"
+        return f"뷰어: {out}{note} (브라우저에서 열었습니다)"
     except OSError as exc:
-        return f"뷰어: {out} (브라우저를 열지 못했습니다: {exc})"
+        return f"뷰어: {out}{note} (브라우저를 열지 못했습니다: {exc})"
 
 
 @mcp.tool()
@@ -1034,7 +1088,8 @@ def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_
         title: 문서 제목 (비우면 모듈 이름).
         label_nets: 선마다 넷 이름 글자를 붙인다 (기본은 도형 데이터에만 저장).
         overwrite: 같은 이름 파일이 있으면 덮어쓴다.
-        open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다.
+        open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다
+            (사용자가 만든 같은 이름 html은 덮어쓰지 않고 <이름>.visio-view.html에 쓴다).
         liberty: .lib 파일 경로(여러 개면 쉼표로). 주면 셀 함수·핀 방향·순차 여부를 이름 추측 대신 Liberty에서 읽는다
             (라이브러리마다 다른 MAOI·MOAI·IOA 같은 셀도 정확히 그린다).
         skew: rtl-netlist-analyzer `rtlna skew --json` 결과(파일 경로 또는 JSON 텍스트, 한 쌍짜리 dict도 됨).
@@ -1140,7 +1195,8 @@ def pptx_to_visio(path: str, save_path: str, slides: str = "", overwrite: bool =
         save_path: 저장할 .vsdx 경로 (허용 폴더 안).
         slides: "1,3" 또는 "2-4". 비우면 전부.
         overwrite: 같은 이름 파일이 있으면 덮어쓴다.
-        open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다.
+        open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다
+            (사용자가 만든 같은 이름 html은 덮어쓰지 않고 <이름>.visio-view.html에 쓴다).
     """
     try:
         import pptx_convert
@@ -1177,6 +1233,9 @@ def pptx_to_visio(path: str, save_path: str, slides: str = "", overwrite: bool =
 def view_visio(path: str, launch: bool = True) -> str:
     """Visio 파일(.vsdx)을 브라우저용 visio-viewer로 연다. 파일을 끼워 넣은 <이름>.html을 같은 폴더에 만들고
     기본 브라우저로 띄운다 (설치·업로드 없음, 확대·이동·도형 검색 가능). 사용자에게 다이어그램을 보여 줄 때 쓴다.
+    같은 이름의 html이 이미 있고 이 도구가 만든 것이 아니면 덮어쓰지 않고 <이름>.visio-view.html에 쓴다
+    (결과에 실제로 쓴 파일 경로가 나온다). 열 수 없는 vsdx면 html을 만들지 않고 오류를 돌려준다.
+    뷰어 페이지는 열 때 Google Fonts 글꼴을 불러온다(인터넷 연결 시).
 
     Args:
         path: .vsdx 경로.
@@ -1186,6 +1245,7 @@ def view_visio(path: str, launch: bool = True) -> str:
         src = _resolve(path)
         if src.suffix.lower() not in EXTS or not src.is_file():
             return f".vsdx 파일이 아닙니다: {src.name}"
+        _open(str(src))  # 깨진 파일이면 html을 만들지 않고 읽기 오류를 돌려준다
         return _open_in_viewer(src, launch)
     except (ValueError, OSError) as exc:
         return str(exc)

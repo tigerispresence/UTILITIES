@@ -409,6 +409,9 @@ class CellLibrary:
 # synthetic RTL cells -------------------------------------------------------------------------
 
 INFO_ASSIGN = CellInfo('RTL_ASSIGN', 'comb', {'I': 'input', 'O': 'output'}, source='rtl')
+# `assign y = sel ? a : b` (1-bit): kept as a mux so set_case_analysis on sel cuts the unselected input
+INFO_RTLMUX = CellInfo('RTL_MUX', 'mux', {'S': 'input', 'D0': 'input', 'D1': 'input', 'O': 'output'},
+                       select_pins={'S'}, source='rtl')
 INFO_COMB = CellInfo('RTL_COMB', 'comb', {'I': 'input', 'O': 'output'}, source='rtl')
 INFO_FF = CellInfo('RTL_FF', 'flop', {'D': 'input', 'CK': 'input', 'R': 'input', 'Q': 'output'},
                    clock_pins={'CK'}, async_pins={'R'}, source='rtl')

@@ -95,6 +95,8 @@ Windows:
   - 도형에 붙은 연결선은 Visio에서도 같은 자리에 붙입니다. 표·차트·SmartArt는 건너뛰고 경고로 알려줍니다.
 - preview_visio: 페이지를 PNG로 렌더링 (visio-viewer와 같은 규칙 — 마스터·스타일 상속, 호·타원호, 점선, 화살표, 글자 줄바꿈·정렬, 배경 페이지, 그림). Visio 화면과 완전히 같지는 않음
 - view_visio: .vsdx를 visio-viewer(브라우저 뷰어)로 연다. 파일을 끼워 넣은 <이름>.html을 같은 폴더에 만들고 기본 브라우저로 띄움
+  - 같은 이름 html이 이미 있고 이 서버가 만든 것(`<meta name="generator" content="visio-mcp">` 표시)이 아니면 덮어쓰지 않고 <이름>.visio-view.html에 씀 (결과에 실제 파일 경로가 나옴). 열 수 없는 vsdx면 html을 만들지 않음
+  - 뷰어 페이지는 열 때 Google Fonts(fonts.googleapis.com)에서 글꼴을 불러옴 (vsdx 내용은 보내지 않음)
   - create_visio_schematic · pptx_to_visio는 저장 뒤 자동으로 이렇게 연다 (끄려면 open_viewer=false)
   - 뷰어 위치: 이 폴더 옆 ../visio-viewer/index.html. 다른 곳이면 환경 변수 VISIO_VIEWER_HTML=<index.html 경로>
 - 저장은 VISIO_ALLOWED_DIRS 안에만, .vsdx로만. 같은 이름 파일은 overwrite=true일 때만 덮어씁니다.

@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -60,7 +61,7 @@ try:
 except ImportError:
     OCR_IMPORTED = False
 
-mcp = _Server("pdf-reader", version="1.4.1")
+mcp = _Server("pdf-reader", version="1.5.0")
 
 MAX_FILE_MB = 200
 MAX_PAGES_PER_CALL = 50
@@ -73,7 +74,6 @@ SKETCH_SIZE = 256  # 유사도 추정용 단어 해시 개수
 SIMILAR_THRESHOLD = 0.6
 INDEX_TIME_BUDGET = 20.0  # list_pdf가 새 파일 분석에 쓰는 최대 초. 넘으면 다음 호출에서 이어서
 SEARCH_TIME_BUDGET = 40.0  # 폴더 검색이 아직 안 읽은 파일을 읽는 데 쓰는 최대 초
-INDEX_PATH = Path(__file__).resolve().parent / ".cache" / "pdf_index.json"
 MAX_IMAGES_RETURNED = 6
 MAX_IMAGE_EDGE = 1568  # AI에게 보여줄 때 긴 변 최대 픽셀. 저장 파일은 원본 크기
 DEFAULT_IMAGE_DIR = "~/Downloads/pdf_images"
@@ -86,16 +86,70 @@ _text_cache: dict[str, list[str]] = {}  # 파일 키 → 페이지별 텍스트 
 _text_cache_chars = 0
 
 
+def _cache_dir() -> Path:
+    """list_pdf 색인을 둘 사용자 캐시 폴더. 서버 폴더(소스 트리) 밖에 두어 복사·공개 시 새지 않게 한다.
+
+    PDF_MCP_CACHE_DIR 환경변수가 있으면 그 폴더, 없으면 OS별 사용자 캐시 폴더:
+    macOS ~/Library/Caches/pdf-mcp, Windows %LOCALAPPDATA%\\pdf-mcp\\Cache,
+    그 밖은 $XDG_CACHE_HOME/pdf-mcp (기본 ~/.cache/pdf-mcp).
+    """
+    custom = os.environ.get("PDF_MCP_CACHE_DIR", "").strip()
+    if custom:
+        return Path(custom).expanduser().resolve()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "pdf-mcp"
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local) if local else Path.home() / "AppData" / "Local"
+        return base / "pdf-mcp" / "Cache"
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg and Path(xdg).expanduser().is_absolute() else Path.home() / ".cache"
+    return base / "pdf-mcp"
+
+
+def _index_path() -> Path:
+    return _cache_dir() / "pdf_index.json"
+
+
+def _restrict_cache_dir(folder: Path) -> None:
+    """이미 있던 캐시 폴더도 본인 전용(700)으로 좁힌다 (macOS·Linux).
+
+    PDF_MCP_CACHE_DIR가 실수로 다른 용도의 폴더(예: 다운로드 폴더)를 가리킬 수 있으므로,
+    본인 소유이고 안에 이 서버의 색인 파일만 있을 때만 권한을 바꾼다.
+    """
+    if not hasattr(os, "getuid"):
+        return  # Windows: 사용자 프로필 아래 폴더는 기본으로 본인 전용
+    try:
+        st = folder.stat()
+        if st.st_uid != os.getuid() or (st.st_mode & 0o077) == 0:
+            return
+        with os.scandir(folder) as it:
+            for n, entry in enumerate(it):
+                if n >= 50 or not entry.name.startswith(("pdf_index.json", ".pdf_index")):
+                    return
+        os.chmod(folder, 0o700)
+    except OSError:
+        pass
+
+
 def _allowed_dirs() -> list[Path]:
     """PDF_ALLOWED_DIRS 환경변수로 접근 가능 디렉터리를 제한한다.
 
-    설정하지 않으면 홈 디렉터리 전체가 허용된다. 사내에서 쓸 때는
-    반드시 지정해서 서버가 읽을 수 있는 범위를 좁히는 것을 권장한다.
+    필수다. 설정하지 않았거나 비어 있으면 (예전처럼 홈 디렉터리 전체를 여는 대신)
+    모든 파일 접근을 거부하고 설정 방법을 알려준다.
     """
     raw = os.environ.get("PDF_ALLOWED_DIRS", "")
-    if not raw:
-        return [Path.home()]
-    return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    dirs = [Path(p.strip()).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    if not dirs:
+        raise ValueError(
+            "PDF_ALLOWED_DIRS 환경변수가 설정되지 않아 파일에 접근할 수 없습니다.\n"
+            "읽을 PDF가 있는 폴더를 지정해 서버를 다시 등록하세요. 예 (Claude Code):\n"
+            "  claude mcp add pdf -s user -e PDF_ALLOWED_DIRS=/Users/<you>/Downloads -- "
+            "/path/to/pdf-mcp/.venv/bin/python /path/to/pdf-mcp/pdf_mcp_server.py\n"
+            "Claude 앱은 claude_desktop_config.json 의 \"env\"에 \"PDF_ALLOWED_DIRS\"를 넣습니다. "
+            "여러 폴더는 macOS·Linux에서 ':', Windows에서 ';'로 구분합니다."
+        )
+    return dirs
 
 
 def _resolve(path_str: str) -> Path:
@@ -245,18 +299,27 @@ def _fingerprint(path: Path) -> dict:
 
 def _load_index() -> dict:
     try:
-        return json.loads(INDEX_PATH.read_text(encoding="utf-8"))
+        return json.loads(_index_path().read_text(encoding="utf-8"))
     except Exception:
         return {}
 
 
 def _save_index(index: dict) -> None:
     try:
-        INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = INDEX_PATH.with_suffix(".tmp")
-        # Windows 기본 인코딩(cp949 등)으로는 일부 한글·기호를 못 쓰므로 UTF-8로 고정한다.
-        tmp.write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(INDEX_PATH)
+        index_path = _index_path()
+        # 색인에는 파일 경로와 문서 첫 줄이 들어가므로 본인만 읽을 수 있게 만든다 (macOS·Linux).
+        index_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _restrict_cache_dir(index_path.parent)
+        # 임시 파일은 처음부터 0600·배타적으로 만들고(mkstemp), 다 쓴 뒤 os.replace로 바꿔 끼운다.
+        fd, tmp_name = tempfile.mkstemp(dir=index_path.parent, prefix=".pdf_index.", suffix=".tmp")
+        try:
+            # Windows 기본 인코딩(cp949 등)으로는 일부 한글·기호를 못 쓰므로 UTF-8로 고정한다.
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(index, ensure_ascii=False))
+            os.replace(tmp_name, index_path)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
     except Exception:
         pass  # 캐시 저장 실패는 다음 호출이 조금 느려질 뿐이다.
 
@@ -304,7 +367,8 @@ def list_pdf(directory: str = "~/Downloads") -> str:
     """디렉터리에서 PDF 파일 목록을 찾는다. 파일을 열지 않고도 고를 수 있게
     페이지 수·첫 줄, 그리고 내용이 같거나 비슷한 다른 파일을 함께 보여준다.
 
-    분석 결과는 서버 폴더의 .cache 에 해시로 저장되어, 새로 생기거나 바뀐 파일만 다시 분석한다.
+    분석 결과는 사용자 캐시 폴더(macOS ~/Library/Caches/pdf-mcp, PDF_MCP_CACHE_DIR로 변경)에
+    저장되어, 새로 생기거나 바뀐 파일만 다시 분석한다.
     처음 한 번은 시간이 걸릴 수 있으며, 시간 한도를 넘으면 나머지는 다음 호출에서 이어서 분석한다.
 
     Args:
@@ -743,18 +807,79 @@ def diff_pdf(path_a: str, path_b: str, max_chars: int = 20000) -> str:
     return "\n".join(out).rstrip()
 
 
-def _save_image(pil, data: bytes, name: str, dest: Path) -> Path:
-    """원본이 JPEG/PNG면 바이트 그대로, 그 밖의 형식(JPEG2000 등)은 PNG로 바꿔 저장한다."""
+MAX_RENAME_TRIES = 1000  # "p001_0 (2).png" ... 새 이름을 찾는 최대 횟수
+
+
+def _current_umask() -> int:
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
+_FILE_MODE = 0o666 & ~_current_umask()  # 저장 이미지 권한은 예전처럼 umask를 따른다 (임포트 시 한 번만 읽음)
+
+
+def _encode_image(pil, data: bytes, name: str) -> tuple[bytes, str]:
+    """원본이 JPEG/PNG면 바이트 그대로, 그 밖의 형식(JPEG2000·CMYK 등)은 PNG로 바꾼다. (바이트, 확장자)"""
     ext = Path(name).suffix.lower()
     if ext in (".jpg", ".jpeg", ".png") and pil.mode != "CMYK":
-        path = dest.with_suffix(".jpg" if ext == ".jpeg" else ext)
-        path.write_bytes(data)
-        return path
+        return data, (".jpg" if ext == ".jpeg" else ext)
     if pil.mode not in ("RGB", "RGBA", "L", "LA", "P", "1"):
         pil = pil.convert("RGB")
-    path = dest.with_suffix(".png")
-    pil.save(path, format="PNG")
-    return path
+    buf = io.BytesIO()
+    pil.save(buf, format="PNG")
+    return buf.getvalue(), ".png"
+
+
+def _write_image(out_dir: Path, stem: str, ext: str, payload: bytes, overwrite: bool) -> tuple[Path, str]:
+    """이미지를 저장하고 (경로, 상태)를 돌려준다. 상태: "new" | "overwritten" | "renamed".
+
+    항상 save_dir 안의 임시 파일(mkstemp: 0600·배타적 생성)에 먼저 쓴 뒤 이름을 붙인다.
+    기존 파일의 내용에 직접 쓰는 일이 없으므로 심볼릭 링크·하드 링크를 통해 허용 범위 밖 파일이
+    바뀌지 않는다.
+    - overwrite=False: 기존 파일을 절대 건드리지 않는다. os.link(임시, 이름)는 이름이 이미 있으면
+      실패하므로(원자적), "p001_0 (2).png"처럼 비어 있는 새 이름을 찾는다.
+    - overwrite=True: 같은 이름의 일반 파일은 os.replace로 바꿔 끼운다 (디렉터리 항목만 교체 →
+      하드 링크가 끊기고 링크된 다른 파일은 그대로). 심볼릭 링크·폴더는 덮어쓰지 않고 새 이름으로 저장.
+    저장 후 파일을 다시 읽어 내용이 같은지 확인하고, 다르면 OSError를 던진다.
+    """
+    target = out_dir / f"{stem}{ext}"
+    fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=f".{stem}.", suffix=".tmp")
+    path = None
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        try:
+            os.chmod(tmp_name, _FILE_MODE)
+        except OSError:
+            pass
+        if overwrite and not target.is_symlink() and target.is_file():
+            os.replace(tmp_name, target)
+            path, status = target, "overwritten"
+        else:
+            for n in range(1, MAX_RENAME_TRIES + 1):
+                cand = target if n == 1 else out_dir / f"{stem} ({n}){ext}"
+                try:
+                    os.link(tmp_name, cand)  # 이름이 있으면 FileExistsError. 링크를 따라가지 않는다.
+                except FileExistsError:
+                    continue
+                except OSError:
+                    # 하드 링크를 지원하지 않는 파일 시스템: 배타적 생성으로 직접 쓴다.
+                    try:
+                        with open(cand, "xb") as fh:
+                            fh.write(payload)
+                    except FileExistsError:
+                        continue
+                path, status = cand, ("new" if n == 1 else "renamed")
+                break
+            if path is None:
+                raise OSError(f"같은 이름 파일이 너무 많습니다 ({target.name} 외 {MAX_RENAME_TRIES}개)")
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    if path.read_bytes() != payload:
+        raise OSError(f"저장 확인 실패: 다시 읽은 내용이 다릅니다 ({path.name})")
+    return path, status
 
 
 def _preview(pil) -> Image:
@@ -777,11 +902,14 @@ def extract_pdf_images(
     min_size: int = 100,
     save_dir: str = "",
     show: bool = True,
+    overwrite: bool = False,
 ) -> list[str | Image]:
     """PDF에 들어 있는 그림(사진·도표 이미지)을 파일로 저장하고, 앞쪽 몇 개는 이미지로 보여준다.
 
     여러 페이지에 반복되는 로고·배너는 한 번만 저장한다. 벡터로 그린 도표는 PDF 안에서
-    이미지가 아니므로 추출되지 않는다.
+    이미지가 아니므로 추출되지 않는다. 파일 이름은 p<쪽>_<번호>.png/.jpg 이다.
+    기존 파일은 덮어쓰지 않는다: 같은 이름이 이미 있으면 "p001_0 (2).png"처럼 새 이름으로
+    저장하고 결과에 표시한다 (같은 PDF를 다시 추출하면 (2) 사본이 생김). 덮어쓰려면 overwrite=True.
 
     Args:
         path: PDF 파일 경로.
@@ -790,18 +918,38 @@ def extract_pdf_images(
         min_size: 긴 변이 이 픽셀보다 작은 이미지(아이콘 등)는 건너뛴다.
         save_dir: 저장할 폴더. 비우면 ~/Downloads/pdf_images/<파일명>/ . 허용 범위 안이어야 한다.
         show: True면 저장한 이미지 중 앞의 6개를 결과에 이미지로 담는다.
+        overwrite: True면 같은 이름의 기존 파일을 덮어쓴다. 기본 False (새 이름으로 저장).
 
     Returns:
-        저장 목록(페이지·크기·파일 경로)과 미리보기 이미지.
+        실제로 쓴 파일 목록(페이지·크기·파일 이름, 새 이름·덮어씀 표시)과 미리보기 이미지.
+        저장한 파일은 다시 읽어 내용을 확인한다.
     """
     if not PIL_AVAILABLE:
         return ["이미지 처리 모듈(pillow)이 설치되지 않았습니다."]
     try:
         reader = _open(path)
         file_path = _resolve(path)
-        out_dir = _resolve(save_dir or f"{DEFAULT_IMAGE_DIR}/{file_path.stem}")
     except ValueError as exc:
         return [str(exc)]
+    if save_dir.strip():
+        try:
+            out_dir = _resolve(save_dir)
+        except ValueError as exc:
+            return [f"save_dir를 쓸 수 없습니다: {save_dir}\n{exc}"]
+        where_label = "save_dir"
+    else:
+        default_dir = f"{DEFAULT_IMAGE_DIR}/{file_path.stem}"
+        try:
+            out_dir = _resolve(default_dir)
+        except ValueError as exc:
+            return [
+                f"기본 저장 폴더({default_dir})가 허용 범위 밖입니다. "
+                f"save_dir에 허용 범위 안의 폴더를 지정하세요.\n{exc}"
+            ]
+        where_label = "기본 저장 폴더"
+    if out_dir.exists() and not out_dir.is_dir():
+        hint = "" if save_dir.strip() else " save_dir로 다른 폴더를 지정하세요."
+        return [f"{where_label}가 폴더가 아니라 파일입니다: {out_dir}{hint}"]
 
     total = len(reader.pages)
     first = max(1, start)
@@ -814,6 +962,7 @@ def extract_pdf_images(
 
     # digest -> {"path", "size", "pages", "pil"}
     saved: dict[str, dict] = {}
+    dir_ready = False
     skipped_small = 0
     errors: list[str] = []
     for i in range(first - 1, last):
@@ -835,13 +984,22 @@ def extract_pdf_images(
             if digest in saved:
                 saved[digest]["pages"].append(i + 1)
                 continue
-            out_dir.mkdir(parents=True, exist_ok=True)
+            if not dir_ready:
+                try:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    return [
+                        f"{where_label} 폴더를 만들 수 없습니다: {out_dir}\n"
+                        f"({exc.strerror or exc}) 경로 중간에 같은 이름의 파일이 있거나 권한이 없을 수 있습니다."
+                    ]
+                dir_ready = True
             try:
-                dest = _save_image(pil, im.data, im.name, out_dir / f"p{i + 1:03d}_{k}")
+                payload, ext = _encode_image(pil, im.data, im.name)
+                dest, status = _write_image(out_dir, f"p{i + 1:03d}_{k}", ext, payload, overwrite)
             except Exception as exc:
                 errors.append(f"p.{i + 1} #{k}: 저장 실패 ({exc})")
                 continue
-            saved[digest] = {"path": dest, "size": pil.size, "pages": [i + 1], "pil": pil}
+            saved[digest] = {"path": dest, "size": pil.size, "pages": [i + 1], "pil": pil, "status": status}
 
     head = [f"# {file_path.name} — 페이지 {first}-{last} / 전체 {total}쪽"]
     if not saved:
@@ -849,11 +1007,20 @@ def extract_pdf_images(
     else:
         head.append(f"이미지 {len(saved)}개 저장: {out_dir}")
         head.append("")
+        mark = {"new": "", "renamed": " — 같은 이름 파일이 있어 새 이름으로 저장", "overwritten": " — 기존 파일 덮어씀"}
         for rec in saved.values():
             w, h = rec["size"]
             pages = rec["pages"]
             where = f"p.{pages[0]}" if len(pages) == 1 else f"p.{pages[0]} 외 {len(pages) - 1}쪽에 반복"
-            head.append(f"- {rec['path'].name} ({w}×{h}, {where})")
+            head.append(f"- {rec['path'].name} ({w}×{h}, {where}){mark[rec['status']]}")
+        renamed = sum(1 for r in saved.values() if r["status"] == "renamed")
+        overwritten = sum(1 for r in saved.values() if r["status"] == "overwritten")
+        if renamed:
+            head.append(
+                f"\n기존 파일 {renamed}개는 그대로 두고 새 이름으로 저장했습니다. 덮어쓰려면 overwrite=true."
+            )
+        if overwritten:
+            head.append(f"\n기존 파일 {overwritten}개를 덮어썼습니다 (overwrite=true).")
     if skipped_small:
         head.append(f"\n작은 이미지 {skipped_small}개는 건너뜀 (긴 변 < {min_size}px).")
     if errors:

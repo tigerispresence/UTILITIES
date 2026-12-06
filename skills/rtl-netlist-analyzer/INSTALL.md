@@ -56,6 +56,9 @@ Expected: `check` reports two stale multicycle paths (SDC lines 9-10) and three 
 `set_output_delay`; `skew` shows launch/capture pairs with skew 3-4 and `HOLD-RISK` / `HALF-CYCLE`
 flags.
 
+Regression tests with hand-checked numbers (case analysis through RTL muxes, packed/typedef widths,
+generated-clock CPPR): `python3 $D/tests/run_tests.py` -> `25 checks, 0 failed`.
+
 Then start a new Claude Code session (skills are discovered at start-up) and ask e.g.
 *"Analyze clock skew of netlist top.v with lib x.lib and sdc top.sdc"* - or type
 `/rtl-netlist-analyzer`.
@@ -77,4 +80,5 @@ rtl-netlist-analyzer/
   scripts/rtlna/              vparse (Verilog), liberty, cells, design (elaboration/graph),
                               sdc (Tcl-lite + object queries), analysis, cli
   examples/                   rtl_demo.sv/.sdc, gate_demo.v/.sdc, demo.lib, cellmap.example.json
+  tests/run_tests.py          regression checks on tests/cases/ (expected values in the script)
 ```

@@ -57,7 +57,10 @@ Design inputs (same for every command):
 
 `G` is a glob on names (`'u_core/*_reg*'`). Row count is `-n N` (0 = all).
 Register names follow synthesis style: RTL `reg [7:0] q` becomes `q_reg[7]`..`q_reg[0]` with pins
-`D`, `CK`, `Q`, `R`; generate scopes are `label[i].`; hierarchy separator is `/`.
+`D`, `CK`, `Q`, `R`; a packed 2-D `logic [3:0][7:0] a` gives `a_reg[3][7]`..`a_reg[0][0]`; a packed
+struct/typedef is flattened to one vector (`pkt_q_reg[14]`..`pkt_q_reg[0]`); generate scopes are
+`label[i].`; hierarchy separator is `/`. A `type: cannot resolve` warning (`-v`) means that signal is
+one node - add the package file that defines the type.
 
 ## Workflow
 
@@ -106,8 +109,9 @@ Register names follow synthesis style: RTL `reg [7:0] q` becomes `q_reg[7]`..`q_
 ## Limitations (mention when relevant)
 
 - No wire/load delay, no slew, no OCV/derates; clock uncertainty and latency SDC are recorded only.
-- `set_case_analysis` cuts arcs from constant nets and selects one leg of library muxes; it does not
-  do full constant propagation through arbitrary logic.
+- `set_case_analysis` cuts arcs from constant nets and selects one leg of library muxes and of RTL
+  `assign y = s ? a : b` (also `!s`, `~s`, `s == 0/1`); it does not do full constant propagation through
+  arbitrary logic, so other conditions keep both clocks on the register.
 - Tcl control flow (`foreach`, `if`, `proc`) in SDC is not executed - use a `write_sdc` output.
 - RTL: interfaces, `defparam`, generate-`case` and instance arrays are approximated (warned with `-v`);
   latches inferred from plain `always @(*)` are treated as combinational.

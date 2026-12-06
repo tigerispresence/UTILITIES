@@ -45,6 +45,10 @@ def load(args):
         incs += i2
         for k, v in d2.items():
             defs.setdefault(k, v)
+    if not args.no_synthesis:
+        # structure of the synthesized design: drops simulation-only code (`ifndef SYNTHESIS),
+        # assertion/coverage macro bodies (e.g. lowRISC prim_assert) and behavioural models
+        defs.setdefault('SYNTHESIS', '1')
     if not files:
         raise SystemExit('no Verilog input (give files or -f filelist)')
     for f in files:
@@ -424,6 +428,23 @@ def cmd_export(args, ctx):
         cd = cm.clocks[args.clock]
         lines = ['digraph "%s" {' % args.clock, '  rankdir=LR; node [shape=box,fontsize=9];']
         seen = set()
+        if cd.prefix and cd.roots:          # generated clock: dashed source path from the master root
+            prev = None
+            for pn, pci in cd.prefix:
+                if pci is None:
+                    node = nl.name(pn)
+                    lines.append('  "%s" [shape=ellipse,style=dashed];' % node)
+                else:
+                    c = nl.cells[pci]
+                    node = c.name
+                    if node not in seen:
+                        seen.add(node)
+                        lines.append('  "%s" [label="%s\\n%s",style=dashed];' % (node, node, c.ctype))
+                if prev is not None and prev != node:
+                    lines.append('  "%s" -> "%s" [style=dashed];' % (prev, node))
+                prev = node
+            if prev is not None and prev != nl.name(cd.roots[0]):
+                lines.append('  "%s" -> "%s" [style=dashed];' % (prev, nl.name(cd.roots[0])))
         for n, t in cd.tree.items():
             if t[2] is None:
                 lines.append('  "%s" [shape=ellipse,style=filled,fillcolor=lightblue];' % nl.name(n))
@@ -536,6 +557,8 @@ def build_parser():
     g.add_argument('--top', help='top module (default: auto)')
     g.add_argument('-I', '--incdir', action='append', help='include directory')
     g.add_argument('-D', '--define', action='append', help='macro define NAME[=VALUE]')
+    g.add_argument('--no-synthesis', action='store_true',
+                   help='do not define SYNTHESIS (defined by default, as a synthesis tool would)')
     g.add_argument('--lib', action='append', help='Liberty file (.lib/.lib.gz) for cell function/pins')
     g.add_argument('--cellmap', help='JSON cell map overriding cell kinds/pins/delays')
     g.add_argument('--sdc', action='append', help='SDC constraint file(s), read in order')

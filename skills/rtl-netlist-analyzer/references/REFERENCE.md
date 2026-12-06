@@ -9,10 +9,20 @@
 | `always @(posedge clk ...)` / `always_ff` | one `RTL_FF` per LHS bit named `<sig>_reg[<bit>]`; pins `D` (data fan-in incl. if/case conditions), `CK`, `R` (async reset/set from the sensitivity list), `Q` |
 | `always_latch` | `RTL_LATCH` (`G` = first `if` condition) |
 | `assign`, `always_comb`, `always @*` | `RTL_ASSIGN` / `RTL_COMB` cells; pure wiring (`assign a = b`, concatenations) is merged into one net |
+| 1-bit `assign y = s ? a : b` | `RTL_MUX` (pins `S`, `D1`, `D0`): `set_case_analysis` on `s` cuts the unselected input, so RTL clock muxes (test-clock bypass, divider bypass) resolve like library muxes. The select polarity is normalised: `!s`, `~s`, `s == 0`, `s == 1'b0`, `0 == s`, `s != 1`, `s == P` (P a parameter = 0/1) swap `D1`/`D0`. Any other condition (`a == b`, `s > 1`, `s == 1'bx`, several signals) is not a mux: it becomes `RTL_ASSIGN` and every clock reaches the output (case analysis does not pick a leg there) |
+| packed types | `logic [3:0][7:0] a` = 32 bits named `a[3][7]` .. `a[0][0]` (registers `a_reg[3][7]`); typedefs from the module, a package (`pkg::t`, `import pkg::*`) or the compilation unit are resolved, including parameter-dependent ones; `t [1:0] x` adds dims outside the typedef's own; packed struct = sum of members, flattened to `[W-1:0]` like synthesis (`s_reg[14]`; a member access `s.f` references the whole struct); packed union = widest member; enum = its base type (`enum logic [2:0]` = 3 bits; no base type: bits of the largest member value); `int`/`integer` 32, `byte` 8. A type that cannot be resolved (unknown name, `parameter type`, name defined in several packages none of which is imported) gives the `-v` warning `type: cannot resolve type T of SIG` and the signal stays one node |
 | memory `reg [7:0] m [0:255]` | one node `m`, written by one `RTL_MEM` register |
 | gate primitives (`and`, `not`, `bufif1` ...) | cells |
 | `generate for/if` | unrolled; scope prefix `label[i].` |
 | hierarchy | flattened, separator `/`; port nets merge with the upper-level net name |
+| SystemVerilog packages | `parameter`/`localparam` and `typedef enum` members are collected; `pkg::NAME`, `import pkg::*` names and enum-typed parameters (`.RegFile(ibex_pkg::RegFileLatch)`) evaluate in ranges, overrides and generate-if |
+| header parameter with no default (`parameter int unsigned N`) | must be set by the instance (positional `#(4)` or named `#(.N(4))`) |
+
+`SYNTHESIS` is defined by default (`--no-synthesis` to turn it off), as a synthesis tool would: it drops
+simulation-only code and assertion/coverage macro bodies (e.g. lowRISC `prim_assert`), which otherwise
+can be mis-parsed into extra logic. Struct/array-valued parameters and `$bits` of types are not evaluated
+(warned, the signal is treated as one node); `always_comb` blocks are modelled per block, so large
+decoders can show false combinational loops - clock tracing is not affected.
 
 Bit dependencies in RTL expressions: wiring, bitwise ops, `~`, `?:` map bit *k* to bit *k* (plus the
 `?:` condition to every bit); `+ - *` map bit *k* to operand bits `0..k`; anything else
@@ -36,7 +46,11 @@ Sources, in order of precedence:
 
 Propagation goes through every combinational cell and ICG `CK -> GCLK`, not through flops.
 A generated clock's latency includes its master's path up to the divider (`prefix`), so skew and the
-CPPR common point are computed across master/generated clocks.
+CPPR common point are computed across master/generated clocks. The prefix ends with the cell that drives
+the generated clock's source pin (e.g. `b1` for `create_generated_clock ... [get_pins b1/Y]`), so
+`clock_root_path`, `cppr_common_latency`, the branch lists, `clocks --sinks` paths and the DOT export are
+the same whichever of the two clocks launches. `export --format dot --clock GEN` draws that source path
+dashed, from the master root to the generated clock's root.
 
 `clocks` columns: `sinks` (registers), `ICG`, `mux` (mux cells in the tree), `inv` (sinks capturing on
 the falling edge after inversion/negedge), `minStg/maxStg` (cells from root), `minLat/maxLat`,
@@ -51,6 +65,7 @@ the falling edge after inversion/negedge), `minStg/maxStg` (cells from root), `m
 | skew | capture - launch (positive: helps setup, hurts hold) |
 | launch_stages / capture_stages | clock cells from root |
 | common_point / cppr_common_latency | last shared clock net and its latency (CPPR credit point) |
+| clock_root_path | clock cells from the root to the common point (shared by launch and capture) |
 | launch_branch / capture_branch | cells after the common point - the skew contributors |
 | launch_edge / capture_edge | `rise`/`fall` after inversions and negedge flops |
 | data_levels / data_delay | longest data path between the two registers |

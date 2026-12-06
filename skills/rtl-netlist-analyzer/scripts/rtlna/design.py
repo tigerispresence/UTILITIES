@@ -3,9 +3,9 @@ and construction of the flat bit-level netlist graph used by all analyses."""
 import re
 from collections import defaultdict
 
-from .vparse import (ConstError, ID_KINDS, KEYWORDS, ParseError, const_eval, find_top, match_close,
-                     parse_number, scan_procedural, split_top)
-from .cells import (INFO_ASSIGN, INFO_COMB, INFO_FF, INFO_FFN, INFO_LATCH, INFO_MEM, prim_info, prim_pins)
+from .vparse import (ConstError, ID_KINDS, KEYWORDS, ParseError, TYPEDEFS, const_eval, find_top,
+                     match_close, parse_number, pkg_value, scan_procedural, split_top)
+from .cells import (INFO_ASSIGN, INFO_COMB, INFO_RTLMUX, INFO_FF, INFO_FFN, INFO_LATCH, INFO_MEM, prim_info, prim_pins)
 
 CONST_PREFIX = '#'
 
@@ -41,7 +41,7 @@ class UnionFind:
 
 
 class Scope:
-    __slots__ = ('prefix', 'module', 'parent', 'env', 'nets', 'mem', 'excl')
+    __slots__ = ('prefix', 'module', 'parent', 'env', 'nets', 'mem', 'excl', 'types', 'dims')
 
     def __init__(self, prefix, module, parent=None):
         self.prefix = prefix
@@ -51,6 +51,8 @@ class Scope:
         self.nets = {}
         self.mem = set()
         self.excl = set()
+        self.types = {}         # typedef name -> spec (declared in this scope)
+        self.dims = {}          # net -> [(msb, lsb), ...] for multi-dimensional packed nets
 
     def param(self, name):
         s = self
@@ -76,6 +78,13 @@ class Scope:
                 return True
             s = s.parent
         return name in self.module.functions
+
+
+class TypeError_(Exception):
+    """A data type whose width cannot be determined (message names the type)."""
+
+
+MAX_BITS = 1 << 20
 
 
 class Cell:
@@ -120,6 +129,7 @@ class Design:
         self.names = set()
         self.top = None
         self.leaf_types = defaultdict(int)
+        self._type_cache = {}      # (declaring scope or package, typedef name) -> (dims, error)
 
     def warn(self, msg, kind=None):
         kind = kind or msg.split(':')[0]
@@ -197,30 +207,158 @@ class Design:
         self.names.add(name)
         return name
 
-    def _declare(self, scope, name, rng, unpacked, line):
+    def _declare(self, scope, name, spec, unpacked, line):
         if unpacked:
             scope.mem.add(name)
             scope.nets[name] = [name]
             return
-        if rng is None:
+        if spec is None:
             if name not in scope.nets:
                 scope.nets[name] = [name]
             return
-        c = find_top(rng, (':',))
+        if spec[0] != 't':                  # legacy: bare range tokens
+            spec = ('t', None, [spec])
         try:
-            if c < 0:
-                msb, lsb = const_eval(rng, scope.param) - 1, 0
-            else:
-                msb, lsb = const_eval(rng[:c], scope.param), const_eval(rng[c + 1:], scope.param)
-        except (ConstError, ParseError, ZeroDivisionError, OverflowError):
+            dims = self._type_dims(spec, scope, 0)
+        except TypeError_ as e:
+            if str(e) == 'mem':
+                scope.mem.add(name)
+                scope.nets[name] = [name]
+                return
+            if name in scope.nets:          # re-declaration (e.g. non-ANSI port): keep the known width
+                return
+            self.warn('type: cannot resolve %s of %s%s (line %s); treated as 1 node' % (e, scope.prefix, name, line))
+            scope.nets.setdefault(name, [name])
+            return
+        except (ConstError, ParseError, ZeroDivisionError, OverflowError, ValueError):
             self.warn('range: cannot evaluate range of %s%s (line %s); treated as 1 node' % (scope.prefix, name, line))
             scope.nets.setdefault(name, [name])
             return
-        if abs(msb - lsb) > 1 << 20:
+        total = 1
+        for a, b in dims:
+            total *= abs(a - b) + 1
+        if total > MAX_BITS:
+            self.warn('range: %s%s has %d bits (line %s); treated as 1 node' % (scope.prefix, name, total, line))
             scope.nets[name] = [name]
             return
-        step = -1 if msb >= lsb else 1
-        scope.nets[name] = ['%s[%d]' % (name, i) for i in range(msb, lsb + step, step)]
+        if not dims:
+            scope.nets[name] = [name]
+            return
+        names = [name]
+        for a, b in dims:
+            step = -1 if a >= b else 1
+            names = ['%s[%d]' % (x, i) for x in names for i in range(a, b + step, step)]
+        scope.dims.pop(name, None)
+        if len(dims) > 1:
+            scope.dims[name] = dims
+        scope.nets[name] = names
+
+    # -- data types
+    @staticmethod
+    def _range(rng, lookup):
+        c = find_top(rng, (':',))
+        if c < 0:
+            return const_eval(rng, lookup) - 1, 0
+        return const_eval(rng[:c], lookup), const_eval(rng[c + 1:], lookup)
+
+    def _lookup_fn(self, ctx):
+        if isinstance(ctx, Scope):
+            return ctx.param
+        return lambda nm: pkg_value(nm, ctx)
+
+    def _find_type(self, pkg, name, ctx):
+        """(spec, ctx of its declaration) for a type name, or raise TypeError_.
+
+        Search order: explicit pkg::, the declaring scope chain (module typedefs), packages imported by the
+        module, the compilation unit, then any package - only if exactly one package defines the name."""
+        if pkg is not None:
+            spec = TYPEDEFS.get(pkg, {}).get(name)
+            if spec is None:
+                raise TypeError_('type %s::%s' % (pkg, name))
+            return spec, pkg
+        if isinstance(ctx, Scope):
+            s = ctx
+            while s is not None:
+                if name in s.types:
+                    return s.types[name], s
+                s = s.parent
+            order = list(ctx.module.imports)
+        else:
+            order = [ctx]
+        for p in order:
+            if name in TYPEDEFS.get(p, {}):
+                return TYPEDEFS[p][name], p
+        if name in TYPEDEFS.get('$unit', {}):
+            return TYPEDEFS['$unit'][name], '$unit'
+        owners = [p for p, tab in TYPEDEFS.items() if name in tab and p != '$unit']
+        if len(owners) == 1:
+            return TYPEDEFS[owners[0]][name], owners[0]
+        if len(owners) > 1:
+            raise TypeError_('type %s (defined in several packages %s, none imported)' % (name, sorted(owners)[:4]))
+        raise TypeError_('type %s' % name)
+
+    def _type_dims(self, spec, ctx, depth):
+        """Packed dimensions [(msb, lsb)], outermost first, of a type spec; [] = 1 bit."""
+        if depth > 64:
+            raise TypeError_('type (typedef nesting too deep)')
+        if spec[0] == 'mem':
+            raise TypeError_('mem')
+        _, base, dims = spec
+        lookup = self._lookup_fn(ctx)
+        own = [self._range(r, lookup) for r in dims]
+        if base is None:
+            inner = []
+        elif base[0] == 'atom':
+            inner = [(base[1] - 1, 0)] if base[1] > 1 else []
+        elif base[0] == 'user':
+            spec2, ctx2 = self._find_type(base[1], base[2], ctx)
+            key = (ctx2, base[2])
+            hit = self._type_cache.get(key)
+            if hit is None:
+                try:
+                    hit = self._type_cache[key] = (self._type_dims(spec2, ctx2, depth + 1), None)
+                except TypeError_ as e:
+                    hit = self._type_cache[key] = (None, str(e))
+            if hit[1] is not None:
+                raise TypeError_(hit[1])
+            inner = hit[0]
+        elif base[0] == 'struct':
+            w = 0
+            for mspec, cnt in base[1]:
+                mw = 1
+                for a, b in (self._type_dims(mspec, ctx, depth + 1) if mspec is not None else []):
+                    mw *= abs(a - b) + 1
+                w = max(w, mw) if base[2] else w + mw * cnt
+            inner = [(w - 1, 0)] if w > 1 else []
+        elif base[0] == 'enum':
+            if base[1] is not None:
+                inner = self._type_dims(base[1], ctx, depth + 1)
+            else:
+                w = self._enum_width(base[2], lookup)
+                inner = [(w - 1, 0)] if w > 1 else []
+        else:
+            raise TypeError_('type %r' % (base,))
+        return own + inner
+
+    @staticmethod
+    def _enum_width(members, lookup):
+        """Width of an enum without a base type: bits of its largest value (what synthesis keeps; the LRM
+        base type int is 32 bits, the constant upper bits are removed).  32 if a value cannot be evaluated."""
+        val, top = 0, 0
+        for part in split_top(members, ','):
+            if not part:
+                continue
+            eq = find_top(part, ('=',))
+            if eq > 0:
+                try:
+                    val = const_eval(part[eq + 1:], lookup)
+                except (ConstError, ParseError, ZeroDivisionError, OverflowError, ValueError):
+                    return 32
+            if find_top(part, ('[',)) >= 0:
+                return 32
+            top = max(top, val)
+            val += 1
+        return max(1, int(top).bit_length())
 
     def _elab_items(self, items, scope, overrides):
         for it in items:
@@ -230,10 +368,15 @@ class Design:
                 if not local and overrides and name in overrides:
                     scope.env[name] = overrides[name]
                     continue
+                if not toks:        # no default and no override
+                    scope.excl.add(name)
+                    continue
                 try:
                     scope.env[name] = const_eval(toks, scope.param)
                 except (ConstError, ParseError, ZeroDivisionError, OverflowError, ValueError):
                     scope.excl.add(name)
+            elif t == 'typedef':
+                scope.types[it[1]] = it[2]
             elif t == 'net':
                 self._declare(scope, it[1], it[2], it[3], it[4])
             elif t == 'excl':
@@ -293,6 +436,9 @@ class Design:
                 return [base + name]
         if not sels:
             return [base + b for b in bits] if bits else [base + name]
+        dims = sc.dims.get(name) if sc is not None else None
+        if dims and len(sels) <= len(dims):
+            return self._select_md(base, name, dims, sels, scope, idx_out)
         rng = self.eval_sel(sels[0], scope) if len(sels) == 1 else None
         if rng is None:
             for s in sels:
@@ -301,6 +447,22 @@ class Design:
         if bits is not None and len(bits) == 1 and bits[0] == name:
             return [base + name]
         return [base + '%s[%d]' % (name, i) for i in rng]
+
+    def _select_md(self, base, name, dims, sels, scope, idx_out):
+        """Bits of name[s0][s1]... for a multi-dimensional packed net; a non-constant index selects the
+        whole dimension (its index bits go to idx_out)."""
+        names = [base + name]
+        for lvl, (a, b) in enumerate(dims):
+            idx = None
+            if lvl < len(sels):
+                idx = self.eval_sel(sels[lvl], scope)
+                if idx is None:
+                    self.refs(sels[lvl], scope, idx_out)
+            if idx is None:
+                step = -1 if a >= b else 1
+                idx = range(a, b + step, step)
+            names = ['%s[%d]' % (x, i) for x in names for i in idx]
+        return names
 
     def refs(self, toks, scope, out, idx_out=None):
         i = 0
@@ -373,12 +535,14 @@ class Design:
                 e = match_close(toks, j)
                 sels.append(toks[j + 1:e])
                 j = e + 1
-            if j != n or len(sels) > 1:
+            if j != n:
                 return None
             sc = scope.find(v0)
+            if len(sels) > 1 and not (sc is not None and len(sels) <= len(sc.dims.get(v0, ()))):
+                return None
             if sc is None and scope.is_excl(v0):
                 return None
-            if sels and self.eval_sel(sels[0], scope) is None:
+            if any(self.eval_sel(x, scope) is None for x in sels):
                 return None
             if sc is not None and v0 in sc.mem:
                 return None
@@ -501,7 +665,7 @@ class Design:
 
     @staticmethod
     def reg_name(bit):
-        m = re.match(r'^(.*?)(\[\d+\])$', bit)
+        m = re.match(r'^(.*?)((?:\[\d+\])+)$', bit)
         if m:
             return m.group(1) + '_reg' + m.group(2)
         return bit + '_reg'
@@ -514,6 +678,8 @@ class Design:
             self._connect(lw, rw)
             return
         src = '%s:%d' % (scope.module.file, line)
+        if lw is not None and len(lw) == 1 and not is_const(lw[0]) and self._ternary(lhs, rhs, lw, scope, line, src):
+            return
         if lw is not None and not any(is_const(x) for x in lw):
             bm = self.bitmap(rhs, scope, len(lw))
             if bm is not None:
@@ -527,6 +693,93 @@ class Design:
         self.refs(lhs, scope, outs, idx)
         self.refs(rhs, scope, ins)
         self._add_comb(scope.prefix + 'assign_L%d' % line, INFO_ASSIGN, ins + idx, outs, src)
+
+    def _ternary(self, lhs, rhs, lw, scope, line, src):
+        """1-bit `assign y = s ? a : b` -> RTL_MUX cell (S, D1, D0). False if rhs is not a plain top-level ternary."""
+        rhs = list(rhs)
+        while len(rhs) > 2 and rhs[0][1] == '(' and match_close(rhs, 0) == len(rhs) - 1:
+            rhs = rhs[1:-1]
+        q = find_top(rhs, ('?',))
+        if q <= 0:
+            return False
+        c = find_top(rhs[q + 1:], (':',))
+        if c < 0:
+            return False
+        c += q + 1
+        ns = self._norm_select(rhs[:q], scope)
+        if ns is None:              # condition is not a (possibly negated / compared) single bit: generic logic
+            return False
+        sel_toks, inverted = ns
+        sel, d1, d0 = [], [], []
+        self.refs(sel_toks, scope, sel)
+        self.refs(rhs[q + 1:c], scope, d1)
+        self.refs(rhs[c + 1:], scope, d0)
+        sel = [x for x in dict.fromkeys(sel) if not is_const(x)]
+        if len(sel) != 1:
+            return False
+        if inverted:                # `!s ? a : b` == `s ? b : a`
+            d1, d0 = d0, d1
+        self._add_cell(self._uniq(scope.prefix + 'assign_L%d' % line), INFO_RTLMUX.name, INFO_RTLMUX,
+                       {'S': sel, 'D1': [x for x in dict.fromkeys(d1) if not is_const(x)],
+                        'D0': [x for x in dict.fromkeys(d0) if not is_const(x)], 'O': list(lw)}, src)
+        return True
+
+    _EQ_OPS = ('==', '!=', '===', '!==')
+
+    def _norm_select(self, toks, scope):
+        """Normalise a ternary condition to (bare 1-bit reference tokens, inverted).
+
+        Handles redundant parentheses, `!s` / `~s`, and comparisons of a reference with the constant 0 or 1
+        (`s == 1'b0`, `0 != s`, ...).  Returns None for any other form, so the caller builds generic logic
+        instead of a select whose polarity would be a guess."""
+        inv = False
+        for _ in range(64):
+            while len(toks) > 2 and toks[0][1] == '(' and match_close(toks, 0) == len(toks) - 1:
+                toks = toks[1:-1]
+            if not toks:
+                return None
+            e = find_top(toks, self._EQ_OPS)
+            if e >= 0:
+                if e == 0 or find_top(toks[e + 1:], self._EQ_OPS) >= 0:
+                    return None
+                lhs, rhs = toks[:e], toks[e + 1:]
+                cv = self._const_side(rhs, scope)
+                other = lhs
+                if cv is None:
+                    cv, other = self._const_side(lhs, scope), rhs
+                if cv not in (0, 1):
+                    return None
+                if (cv == 0) != (toks[e][1] in ('!=', '!==')):
+                    inv = not inv
+                toks = other
+                continue
+            if toks[0][0] == 'op' and toks[0][1] in ('!', '~'):
+                inv = not inv
+                toks = toks[1:]
+                continue
+            break
+        k, v, _ = toks[0]
+        if k not in ID_KINDS or (k == 'id' and (v in KEYWORDS or v.startswith('$'))):
+            return None
+        j, n = 1, len(toks)
+        while j < n:
+            if toks[j][1] == '[':
+                j = match_close(toks, j) + 1
+            elif toks[j][1] == '.' and j + 1 < n and toks[j + 1][0] in ID_KINDS:
+                j += 2
+            else:
+                return None
+        return toks, inv
+
+    def _const_side(self, toks, scope):
+        """Integer value if toks is a constant expression (literal / parameter), else None."""
+        if not toks or self.refs(toks, scope, []) or \
+                any(t[0] == 'num' and re.search(r"^'[xXzZ]$|'[sS]?[bBoOdDhH].*[xXzZ?]", t[1]) for t in toks):
+            return None
+        try:
+            return const_eval(toks, scope.param)
+        except (ConstError, ParseError, ZeroDivisionError, OverflowError, ValueError, IndexError):
+            return None
 
     def _always(self, it, scope):
         _, kind, sens, body, line = it
@@ -588,7 +841,7 @@ class Design:
             en = self.refs(first_if, scope, []) if first_if else []
             for b, f in fan.items():
                 d = [x for x in (f | cset) if x not in en]
-                self._add_cell(self._uniq(self.reg_name(b).replace('_reg', '_latch')), INFO_LATCH.name,
+                self._add_cell(self._uniq(re.sub(r'_reg((?:\[\d+\])*)$', r'_latch\1', self.reg_name(b))), INFO_LATCH.name,
                                INFO_LATCH, {'D': d, 'G': en[:1], 'R': [], 'Q': [b]}, src)
             return
         groups = {}
