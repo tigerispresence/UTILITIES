@@ -1012,7 +1012,8 @@ def _open_in_viewer(vsdx: Path, launch: bool = True) -> str:
 
 @mcp.tool()
 def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_nets: bool = False,
-                           overwrite: bool = False, open_viewer: bool = True, liberty: str = "") -> str:
+                           overwrite: bool = False, open_viewer: bool = True, liberty: str = "",
+                           skew: str = "", skew_pairs: str = "3") -> str:
     """논리 회로 넷리스트로 Visio 회로도(.vsdx)를 만든다. 게이트 기호(AND·OR·NAND·NOR·XOR·XNOR·NOT·BUF),
     D 플립플롭·래치·2:1 MUX, 표준 셀(TSMC·ARM·sky130 이름)은 논리 함수대로 게이트 나무로 그린다
     (AOI/OAI/AO/OA, IND/INR/IIND, IAO/IOA, AOAI/OAOI, MAOI/MOAI, a2bb2oi 같은 반전 입력은 동그라미),
@@ -1036,6 +1037,11 @@ def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_
         open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다.
         liberty: .lib 파일 경로(여러 개면 쉼표로). 주면 셀 함수·핀 방향·순차 여부를 이름 추측 대신 Liberty에서 읽는다
             (라이브러리마다 다른 MAOI·MOAI·IOA 같은 셀도 정확히 그린다).
+        skew: rtl-netlist-analyzer `rtlna skew --json` 결과(파일 경로 또는 JSON 텍스트, 한 쌍짜리 dict도 됨).
+            주면 스큐 쌍마다 페이지를 하나씩 만들어 공통 클록 경로(보라)·launch 가지(빨강)·capture 가지(파랑)·
+            데이터 경로(초록)를 색칠하고, 갈림점(CPPR 공통점)에 주황 표시, 두 레지스터를 옅게 칠하고, 범례를 단다.
+        skew_pairs: 그릴 쌍. 숫자면 |skew|가 큰 순서로 그만큼 (기본 3),
+            "_442_->_421_/D, u1/q_reg" 처럼 쓰면 launch·capture 이름(일부만 써도 됨)이 맞는 쌍만.
     """
     try:
         import schematic
@@ -1054,8 +1060,23 @@ def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_
         if not nl.cells:
             why = "\n".join(f"- {w}" for w in nl.warnings[:10])
             return "넷리스트에서 셀(게이트)을 찾지 못했습니다. 형식 예시는 도구 설명을 보세요." + (f"\n{why}" if why else "")
-        page, info = schematic.build_page(nl, title or nl.name, label_nets)
-        vsdx_writer.save([page], str(out), title or nl.name)
+        hl_pairs = _skew_selection(skew, skew_pairs) if skew.strip() else []
+        if skew.strip() and not hl_pairs:
+            return "skew 결과에서 고른 쌍이 없습니다 (skew_pairs를 확인하세요)."
+        if hl_pairs:
+            pages, info = [], None
+            for k, rec in enumerate(hl_pairs, 1):
+                pg, inf = schematic.build_page(nl, f"skew {k}: {rec.get('launch')} → {rec.get('capture')}"[:31],
+                                               label_nets, schematic.skew_highlight(rec))
+                pages.append(pg)
+                if info is None:
+                    info = inf
+                else:
+                    info["warnings"] += [w for w in inf["warnings"] if w not in info["warnings"]]
+        else:
+            page, info = schematic.build_page(nl, title or nl.name, label_nets)
+            pages = [page]
+        vsdx_writer.save(pages, str(out), title or nl.name)
     except (ValueError, OSError) as exc:
         return str(exc)
     except ImportError as exc:
@@ -1069,6 +1090,9 @@ def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_
     guessed = sorted({c.label for c in nl.cells if c.func_src == "guess"})
     if lib_note:
         lines.append(lib_note)
+    for k, rec in enumerate(hl_pairs, 1):
+        lines.append(f"페이지 {k}: {rec.get('launch')} → {rec.get('capture')}  skew {rec.get('skew')}  "
+                     f"공통점 {rec.get('common_point') or '-'}  {' '.join(rec.get('flags') or [])}")
     if guessed:
         lines.append("이름으로 미루어 그린 셀 (라이브러리마다 다를 수 있어 liberty로 확인 권장): " + ", ".join(guessed))
     if info["warnings"]:
@@ -1077,6 +1101,31 @@ def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_
         lines.append(_open_in_viewer(out))
     lines.append("모양 확인: preview_visio로 미리보기를 볼 수 있습니다.")
     return "\n".join(lines)
+
+
+def _skew_selection(skew: str, which: str) -> list[dict]:
+    """rtlna skew --json 결과에서 그릴 쌍을 고른다."""
+    import json as _json
+    src = skew.strip()
+    if not src.startswith(("{", "[")):
+        src = _resolve(src).read_text(encoding="utf-8", errors="replace")
+    data = _json.loads(src)
+    recs = data.get("pairs", [data]) if isinstance(data, dict) else list(data)
+    recs = [r for r in recs if isinstance(r, dict) and r.get("launch") and r.get("capture")]
+    which = (which or "").strip()
+    if not which or which.isdigit():
+        n = int(which or 3)
+        recs = sorted(recs, key=lambda r: -abs(r["skew"]) if isinstance(r.get("skew"), (int, float)) else 0)
+        return recs[:max(1, n)]
+    out = []
+    for item in [x.strip() for x in which.split(",") if x.strip()]:
+        a, _, b = item.partition("->")
+        a, b = a.strip(), b.strip()
+        for r in recs:
+            if a in r["launch"] and (not b or b in r["capture"]) and r not in out:
+                out.append(r)
+                break
+    return out
 
 
 @mcp.tool()
