@@ -967,11 +967,56 @@ def _check_glue(out: Path, expected: list[tuple[int, int]]) -> str:
     return f"자체 확인: 불일치 — 빠진 연결 {missing}, 예상 밖 연결 {extra} (버그일 수 있으니 알려주세요)"
 
 
+def _viewer_html() -> Path | None:
+    """visio-viewer/index.html 위치. VISIO_VIEWER_HTML 환경 변수가 있으면 그것, 없으면 이 폴더 옆 visio-viewer."""
+    env = os.environ.get("VISIO_VIEWER_HTML", "").strip()
+    p = Path(env).expanduser() if env else Path(__file__).resolve().parent.parent / "visio-viewer" / "index.html"
+    return p if p.is_file() else None
+
+
+def _launch(path: Path) -> None:
+    """기본 브라우저로 연다. stdio MCP라 표준 출력에 아무것도 새지 않게 한다."""
+    import subprocess
+    if sys.platform == "win32":
+        os.startfile(str(path))  # noqa: S606
+        return
+    cmd = ["open", str(path)] if sys.platform == "darwin" else ["xdg-open", str(path)]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def _open_in_viewer(vsdx: Path, launch: bool = True) -> str:
+    """vsdx를 visio-viewer HTML에 넣은 <이름>.html을 옆에 만들고 브라우저로 연다. 결과 한 줄을 돌려준다."""
+    import base64
+    import html as _html
+    viewer = _viewer_html()
+    if viewer is None:
+        return "뷰어: visio-viewer/index.html을 찾지 못했습니다 (VISIO_VIEWER_HTML로 경로 지정 가능)."
+    page = viewer.read_text(encoding="utf-8")
+    data = base64.b64encode(vsdx.read_bytes()).decode("ascii")
+    block = (f'<script id="vsdx-data" type="application/octet-stream" data-name="{_html.escape(vsdx.name)}">'
+             + "\n".join(data[i:i + 120] for i in range(0, len(data), 120)) + "</script>\n")
+    idx = page.rfind("<script>")
+    if idx < 0 or 'getElementById(\'vsdx-data\')' not in page:
+        return "뷰어: 이 버전의 visio-viewer는 파일 끼워 넣기를 지원하지 않습니다. 뷰어를 최신으로 바꿔 주세요."
+    out = vsdx.with_suffix(".html")
+    out.write_text(page[:idx] + block + page[idx:], encoding="utf-8")
+    if not launch:
+        return f"뷰어: {out}"
+    try:
+        _launch(out)
+        return f"뷰어: {out} (브라우저에서 열었습니다)"
+    except OSError as exc:
+        return f"뷰어: {out} (브라우저를 열지 못했습니다: {exc})"
+
+
 @mcp.tool()
 def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_nets: bool = False,
-                           overwrite: bool = False) -> str:
+                           overwrite: bool = False, open_viewer: bool = True, liberty: str = "") -> str:
     """논리 회로 넷리스트로 Visio 회로도(.vsdx)를 만든다. 게이트 기호(AND·OR·NAND·NOR·XOR·XNOR·NOT·BUF),
-    D 플립플롭·래치·2:1 MUX, 그 밖의 셀은 핀 이름 상자로 그리고, 선은 모두 게이트 핀(연결점)에 붙인다
+    D 플립플롭·래치·2:1 MUX, 표준 셀(TSMC·ARM·sky130 이름)은 논리 함수대로 게이트 나무로 그린다
+    (AOI/OAI/AO/OA, IND/INR/IIND, IAO/IOA, AOAI/OAOI, MAOI/MOAI, a2bb2oi 같은 반전 입력은 동그라미),
+    가산기·ICG·3상태 버퍼·지연·타이 셀은 전용 기호, 그 밖의 셀은 핀 이름 상자로 그리고, 선은 모두 게이트 핀(연결점)에 붙인다
     (Visio에서 게이트를 옮겨도 선이 따라온다). 신호는 왼쪽→오른쪽, 되먹임은 위·아래로 돌린다.
 
     그림(회로도 이미지)에서 옮길 때: 먼저 그림을 보고 넷리스트를 쓰고, 사용자에게 확인받은 뒤 이 도구를 쓴다.
@@ -988,6 +1033,9 @@ def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_
         title: 문서 제목 (비우면 모듈 이름).
         label_nets: 선마다 넷 이름 글자를 붙인다 (기본은 도형 데이터에만 저장).
         overwrite: 같은 이름 파일이 있으면 덮어쓴다.
+        open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다.
+        liberty: .lib 파일 경로(여러 개면 쉼표로). 주면 셀 함수·핀 방향·순차 여부를 이름 추측 대신 Liberty에서 읽는다
+            (라이브러리마다 다른 MAOI·MOAI·IOA 같은 셀도 정확히 그린다).
     """
     try:
         import schematic
@@ -997,6 +1045,12 @@ def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_
             src = _resolve(src).read_text(encoding="utf-8", errors="replace")
         out = _out_path(save_path, overwrite)
         nl = schematic.parse(src)
+        lib_note = ""
+        if liberty.strip():
+            n_lib = 0
+            for lp in [x.strip() for x in liberty.split(",") if x.strip()]:
+                n_lib += schematic.apply_liberty(nl, _resolve(lp).read_text(encoding="utf-8", errors="replace"))
+            lib_note = f"Liberty로 정한 셀 {n_lib}개"
         if not nl.cells:
             why = "\n".join(f"- {w}" for w in nl.warnings[:10])
             return "넷리스트에서 셀(게이트)을 찾지 못했습니다. 형식 예시는 도구 설명을 보세요." + (f"\n{why}" if why else "")
@@ -1012,14 +1066,22 @@ def create_visio_schematic(netlist: str, save_path: str, title: str = "", label_
              f"셀 {info['cells']}개 ({kinds}) · 입력 {info['inputs']} · 출력 {info['outputs']} · 넷 {info['nets']} · "
              f"선 {info['wires']} · 갈림점 {info['dots']} · 되먹임 {info['feedback']} · 페이지 {w:.1f}×{h:.1f}in",
              _check_glue(out, [(a, b) for a, b, _ in info["expected"]])]
+    guessed = sorted({c.label for c in nl.cells if c.func_src == "guess"})
+    if lib_note:
+        lines.append(lib_note)
+    if guessed:
+        lines.append("이름으로 미루어 그린 셀 (라이브러리마다 다를 수 있어 liberty로 확인 권장): " + ", ".join(guessed))
     if info["warnings"]:
         lines.append("경고:\n" + "\n".join(f"- {x}" for x in info["warnings"][:30]))
+    if open_viewer:
+        lines.append(_open_in_viewer(out))
     lines.append("모양 확인: preview_visio로 미리보기를 볼 수 있습니다.")
     return "\n".join(lines)
 
 
 @mcp.tool()
-def pptx_to_visio(path: str, save_path: str, slides: str = "", overwrite: bool = False) -> str:
+def pptx_to_visio(path: str, save_path: str, slides: str = "", overwrite: bool = False,
+                  open_viewer: bool = True) -> str:
     """PowerPoint(.pptx)에 그린 도형을 Visio(.vsdx)로 옮긴다. 슬라이드 하나 → 페이지 하나.
     위치·크기·회전·채움·선·글자, 기본 도형과 자유형 모양, 그림, 그룹(풀어서)을 옮기고,
     도형에 붙은 연결선은 Visio에서도 같은 위치에 붙인다. 표·차트·SmartArt는 건너뛰고 알려준다.
@@ -1029,6 +1091,7 @@ def pptx_to_visio(path: str, save_path: str, slides: str = "", overwrite: bool =
         save_path: 저장할 .vsdx 경로 (허용 폴더 안).
         slides: "1,3" 또는 "2-4". 비우면 전부.
         overwrite: 같은 이름 파일이 있으면 덮어쓴다.
+        open_viewer: 저장 뒤 visio-viewer로 만든 <이름>.html을 옆에 두고 브라우저로 연다.
     """
     try:
         import pptx_convert
@@ -1056,7 +1119,27 @@ def pptx_to_visio(path: str, save_path: str, slides: str = "", overwrite: bool =
              f"(도형에 붙은 끝 {st['glued']}) · 건너뜀 {st['skipped']}"]
     if st["warnings"]:
         lines.append("경고:\n" + "\n".join(f"- {x}" for x in st["warnings"][:30]))
+    if open_viewer:
+        lines.append(_open_in_viewer(out))
     return "\n".join(lines)
+
+
+@mcp.tool()
+def view_visio(path: str, launch: bool = True) -> str:
+    """Visio 파일(.vsdx)을 브라우저용 visio-viewer로 연다. 파일을 끼워 넣은 <이름>.html을 같은 폴더에 만들고
+    기본 브라우저로 띄운다 (설치·업로드 없음, 확대·이동·도형 검색 가능). 사용자에게 다이어그램을 보여 줄 때 쓴다.
+
+    Args:
+        path: .vsdx 경로.
+        launch: false면 html만 만들고 브라우저는 열지 않는다.
+    """
+    try:
+        src = _resolve(path)
+        if src.suffix.lower() not in EXTS or not src.is_file():
+            return f".vsdx 파일이 아닙니다: {src.name}"
+        return _open_in_viewer(src, launch)
+    except (ValueError, OSError) as exc:
+        return str(exc)
 
 
 @mcp.tool()

@@ -59,7 +59,7 @@ Windows:
 - diff_visio: 두 버전 비교 → 도형 추가·삭제·글자/데이터 변경, 연결 추가·삭제 (페이지는 이름으로 짝지음)
 - ocr_visio: 다이어그램에 붙여 넣은 그림(스크린샷·스캔) 속 글자 OCR
 - summarize_diagram (prompt): 흐름·담당별 역할 요약 템플릿
-- 만들기: create_visio_schematic · pptx_to_visio · preview_visio (아래 절)
+- 만들기: create_visio_schematic · pptx_to_visio · preview_visio · view_visio (아래 절)
 
 ## 만들기 도구 (회로도 · PPTX → Visio)
 
@@ -68,7 +68,19 @@ Windows:
     (`{"inputs": [...], "outputs": [...], "cells": [{"name", "type", "inputs", "output"} 또는 {"name", "type", "pins": {핀: 넷}}]}`).
     텍스트를 바로 넣거나 .v/.json 파일 경로를 줍니다.
   - 기호: AND·OR·NAND·NOR·XOR·XNOR·NOT·BUF 게이트 모양, D 플립플롭(클럭 삼각형, 스캔 SI/SE, 리셋·셋)·래치·2:1 MUX,
+    표준 셀은 논리 함수대로 게이트 나무로 그립니다 (반전 입력은 게이트 입구의 동그라미):
+    AOI·OAI·AO·OA(21…2222), IND·INR·IIND (`IND2 = !(!A1 & B1)`), IAO·IOA, AOAI211·OAOI211, MAOI22·MOAI22,
+    sky130 a2bb2oi·a21boi·nand2b (핀 이름이 _N이면 반전).
+    전용 기호: 가산기(Σ FA/HA, 4:2 압축기), 클록 게이트 ICG(인에이블(+TE) → 래치 → AND, CKLH형은 OR),
+    3상태 버퍼·인버터(BUFT·INVT·ebufn: 위쪽 인에이블, 낮은 쪽 활성이면 동그라미), 지연 셀(DEL·dlygate: DLY 삼각형),
+    타이 셀(TIE 1/0), 다수결 MAOI222(MAJ 상자), MUX3·MUX4(상자, 선택 핀은 아래쪽).
     그 밖의 셀은 핀 이름이 붙은 상자. 입출력 포트는 화살표 모양, 구동 없는 넷은 점선 포트로 표시하고 경고합니다.
+  - 셀 이름: 표준 게이트 이름(and2, NAND2X1), TSMC(ND2D1BWP…, CKND2BWP=클록 인버터, CKND2D2BWP=클록 NAND,
+    AOI21D1BWP, FA1D1BWP, CKLNQD1BWP), sky130(sky130_fd_sc_hd__a21oi_1, __dlclkp_1)을 알아봅니다.
+    DCAP·FILL·TAPCELL 같은 물리 전용 셀은 그리지 않습니다.
+  - liberty="a.lib,b.lib"를 주면 셀 함수·핀 방향·플립플롭/래치/ICG 여부를 Liberty에서 읽습니다 (이름 추측보다 우선).
+    IOA·IAOI·IOAI·MAOI22·MOAI22는 라이브러리마다 정의가 달라, Liberty 없이 그리면 결과에 "이름으로 미루어 그린 셀"로 알려 줍니다.
+  - label_nets=true면 넷 이름을 넷마다 한 번, 가장 긴 가로 구간 바로 위에 붙입니다 (선과 겹치지 않음).
   - 배치·배선: 입력 → 출력 순서로 왼→오른쪽 열, 직각 배선, 갈림점에 점, 되먹임(플립플롭·래치 루프)은 위·아래로 우회.
     선은 모두 게이트 핀(연결점)에 붙어 있어 Visio에서 게이트를 옮기면 선이 따라옵니다.
   - 도형 데이터: 게이트 = 셀·이름·핀(핀=넷), 선 = 넷 이름. read_visio로 다시 읽으면 넷리스트가 그대로 나옵니다.
@@ -77,6 +89,9 @@ Windows:
   - 위치·크기·회전·뒤집기·채움·선(굵기·점선·화살표)·글자, 기본 도형 약 40종과 자유형(custGeom) 경로, 그림, 그룹(풀어서)
   - 도형에 붙은 연결선은 Visio에서도 같은 자리에 붙입니다. 표·차트·SmartArt는 건너뛰고 경고로 알려줍니다.
 - preview_visio: 페이지를 PNG로 렌더링 (visio-viewer와 같은 규칙 — 마스터·스타일 상속, 호·타원호, 점선, 화살표, 글자 줄바꿈·정렬, 배경 페이지, 그림). Visio 화면과 완전히 같지는 않음
+- view_visio: .vsdx를 visio-viewer(브라우저 뷰어)로 연다. 파일을 끼워 넣은 <이름>.html을 같은 폴더에 만들고 기본 브라우저로 띄움
+  - create_visio_schematic · pptx_to_visio는 저장 뒤 자동으로 이렇게 연다 (끄려면 open_viewer=false)
+  - 뷰어 위치: 이 폴더 옆 ../visio-viewer/index.html. 다른 곳이면 환경 변수 VISIO_VIEWER_HTML=<index.html 경로>
 - 저장은 VISIO_ALLOWED_DIRS 안에만, .vsdx로만. 같은 이름 파일은 overwrite=true일 때만 덮어씁니다.
 
 ### 회로도 그림(이미지)을 Visio로

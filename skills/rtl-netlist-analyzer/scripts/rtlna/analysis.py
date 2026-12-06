@@ -36,6 +36,7 @@ class ClockDef:
         self.virtual = False
         self.tree = {}                   # net -> (lat, stages, prev, cell, inv)
         self.reconv = set()
+        self.nonunate = set()            # clock-path cells whose arc is non-unate (XOR, mux select): edge unknown
         self.prefix = []                 # [(net, cell)] path from the ultimate master root (generated clocks)
         self.prefix_lat = 0.0
         self.prefix_stages = 0
@@ -185,7 +186,11 @@ class ClockModel:
                     if tree[o][2] != n and o not in cd.roots:
                         reconv.add(o)
                     continue
-                tree[o] = (lat + nl.cell_delay[ci], st + 1, n, ci, inv ^ nl.cells[ci].info.inverting)
+                sv = nl.arc_sense.get((ci, n, o))
+                if sv == 'non':
+                    cd.nonunate.add(nl.cells[ci].name)
+                flip = (sv == 'neg') if sv in ('pos', 'neg') else nl.cells[ci].info.inverting
+                tree[o] = (lat + nl.cell_delay[ci], st + 1, n, ci, inv ^ flip)
                 q.append(o)
         cd.tree = tree
         cd.reconv = reconv
@@ -350,6 +355,7 @@ class ClockModel:
             max_skew=(max(lats) - min(lats)) if lats else None,
             min_stages=min(sts) if sts else None, max_stages=max(sts) if sts else None,
             stage_histogram=dict(sorted(hist.items())), reconvergent_nets=len(cd.reconv),
+            nonunate_cells=sorted(cd.nonunate),
             leaf_drivers=len(leaf_drv), max_leaf_fanout=max(leaf_drv.values()) if leaf_drv else 0,
             line=cd.line, virtual=cd.virtual,
         )
@@ -1006,6 +1012,9 @@ class Analyzer:
             if s['inverted_sinks'] and s['inverted_sinks'] != s['sinks']:
                 add('INFO', 'clock', 'clock %s: %d of %d sinks capture on the falling edge (half-cycle paths possible)'
                     % (name, s['inverted_sinks'], s['sinks']), cd.line)
+            if s.get('nonunate_cells'):
+                add('WARN', 'clock', 'clock %s: non-unate cells in the clock path (sink edge assumed, verify): %s'
+                    % (name, ', '.join(s['nonunate_cells'][:8])), cd.line)
             if s['reconvergent_nets']:
                 add('INFO', 'clock', 'clock %s: %d reconvergent nets in the clock network (mux/XOR in clock path)'
                     % (name, s['reconvergent_nets']), cd.line)

@@ -7,6 +7,7 @@ import fnmatch
 import json
 import re
 
+from . import logic, namefunc
 from .liberty import lib_clock_pins
 
 
@@ -25,8 +26,12 @@ R_INV = _rx(r'^(INV|IV|NOT|IN\d|INX|CLKINV|CKN)')
 R_BUF = _rx(r'^(BUF|NBUF|BU\d|DLY|DEL|BF|CLKBUF|CKB|SBUF|IBUF|OBUF)')
 R_MUX = _rx(r'MUX|^MX|^CKMUX')
 R_MUXI = _rx(r'^MXI|MUXI|MUXN|MXN')
-R_INVERTING = _rx(r'^(ND|NR|NAND|NOR|AOI|OAI|XNOR|XNR|XN\d|MXI|IAO|IOA)')
+P_POWER = re.compile(r'^(VPWR|VGND|VPB|VNB|VDD\w*|VSS\w*|VBP|VBN|VNW|VPW|VPP|VBB|GND|PWR)$', re.I)
+R_INVERTING = _rx(r'^(ND|NR|NAND|NOR|AOI|OAI|XNOR|XNR|XN\d|MXI|IAO|IOA|CKND\d|CKNR)')
 R_TIE = _rx(r'^(TIE|CONB|LOGIC0|LOGIC1)')
+R_PHYS = _rx(r'^(DCAP|DECAP|FILL|GFILL|FILLER|TAPCELL|TAP\d|WELLTAP|ENDCAP|BOUNDARY|ANTENNA|ANT\d|PHY_?FILL|'
+              r'TAPVPWRVGND|DIODE|CORNER|SPACER)')
+R_CLKGATE2 = _rx(r'^CK(ND\d+D\d|NR\d|AN\d|OR\d|XOR\d)')   # TSMC clock NAND/NOR/AND/OR/XOR (not CKND inverter)
 R_MACRO = _rx(r'RAM|ROM|SRAM|^RF\d|REGFILE|MEM|PLL|FIFO|DPRAM|SPRAM|TPRAM|_HM_|DLL|OSC')
 
 P_OUT = _rx(r'^(Z|ZN|ZB|Y|YN|YB|Q|QN|QB|Q_N|NQ|QBAR|X|O|ON|OUT|OUTB|GCLK|ENCLK|ECK|GCK|CKO|CLKOUT|'
@@ -43,7 +48,7 @@ P_SELECT = _rx(r'^(S|S\d|SEL\w*|SN|S0N|I?S\d?)$')
 
 class CellInfo:
     __slots__ = ('name', 'kind', 'pin_dir', 'clock_pins', 'async_pins', 'neg_edge', 'inverting',
-                 'delay', 'arcs', 'source', 'select_pins')
+                 'delay', 'arcs', 'source', 'select_pins', 'func', 'sense')
 
     def __init__(self, name, kind='comb', pin_dir=None, clock_pins=(), async_pins=(), neg_edge=False,
                  inverting=False, delay=1.0, arcs=None, source='heuristic', select_pins=()):
@@ -58,6 +63,8 @@ class CellInfo:
         self.arcs = arcs            # out_pin -> set(in_pins) or None (all-to-all)
         self.source = source
         self.select_pins = set(select_pins)
+        self.func = None            # gate class: NAND2, AOI21, OAI22, AO21, MUX2, MAJ3I, FA, HA, ...
+        self.sense = None           # out_pin -> {in_pin: 'pos'|'neg'|'non'} (Liberty only)
 
     def is_seq(self):
         return self.kind in ('flop', 'latch', 'macro')
@@ -67,14 +74,82 @@ class CellInfo:
 
 
 def base_name(ctype):
+    """Library-neutral cell name: drop 'lib__' prefixes (sky130) and TSMC drive/library suffixes
+    (ND2D1BWP30P140LVT -> ND2, CKND2BWP -> CKN, CKND2D4BWP -> CKND2)."""
     b = ctype.split('__')[-1]
+    if re.search(r'BWP', b, re.I):
+        b = re.sub(r'(D\d+(P\d+)?)?BWP\w*$', '', b, flags=re.I)
     return b
+
+
+# name -> gate class for libraries without Liberty (TSMC, ARM/Artisan, sky130, generic)
+_NAME_FUNC = [
+    (_rx(r'^(?:CK)?(?:ND|NAND)(\d)'), 'NAND{}'), (_rx(r'^(?:CK)?(?:NR|NOR)(\d)'), 'NOR{}'),
+    (_rx(r'^(?:CK)?(?:XNR|XNOR|XN)(\d)'), 'XNOR{}'), (_rx(r'^(?:CK)?XOR(\d)'), 'XOR{}'),
+    (_rx(r'^(?:CK)?(?:AN|AND)(\d)'), 'AND{}'), (_rx(r'^(?:CK)?OR(\d)'), 'OR{}'),
+    (_rx(r'^AOI(\d+)'), 'AOI{}'), (_rx(r'^OAI(\d+)'), 'OAI{}'), (_rx(r'^AO(\d+)'), 'AO{}'), (_rx(r'^OA(\d+)'), 'OA{}'),
+    (_rx(r'^MAOI222'), 'MAJ3I'), (_rx(r'^MAJ3?$|^MAJ\d'), 'MAJ3'),
+    (_rx(r'^(IND|NAND\dB)(\d)?'), 'NAND+INV'), (_rx(r'^(INR|NOR\dB)(\d)?'), 'NOR+INV'),
+    (_rx(r'^(IAO|IOA|MOAI|AOI\d+B|OAI\d+B|A2BB|O2BB)\w*'), 'MIXED'),
+    (_rx(r'^(FA\d|FA_|FAX|ADDF|FADD|FULLADD|FA$)'), 'FA'), (_rx(r'^(HA\d|HA_|HAX|ADDH|HADD|HALFADD|HA$)'), 'HA'),
+    (_rx(r'^(CMPR|CMPE)\d*'), 'COMPRESSOR'),
+    (_rx(r'^(?:CK)?MUX(\d)N|^MXI(\d)'), 'MUX{}I'), (_rx(r'^(?:CK)?MUX(\d)|^MX(\d)'), 'MUX{}'),
+]
+
+
+_NEG = re.compile(r'^(INV|NAND|NOR|AOI|OAI|MAJ3I)')
+_POS = re.compile(r'^(BUF|AND|OR|AO|OA|MAJ3$)')
+
+
+def heuristic_sense(func, info):
+    """Per-pin sense implied by a gate class (name-only libraries). None when the class does not say."""
+    if not func:
+        return None
+    outs = info.outputs()
+    ins = [p for p, d in info.pin_dir.items() if d == 'input']
+    if not outs or not ins:
+        return None
+    out = {}
+    for o in outs:
+        if func in ('FA', 'HA'):
+            s = {p: ('non' if re.match(r'^(S|SUM|SN)$', o, re.I) else 'pos') for p in ins}
+        elif func.endswith('+INV'):          # TSMC IND2/INR2: A1 is the inverted input
+            inv_pin = next((p for p in ins if p.upper() in ('A1', 'AN', 'A_N', 'A1N')), None)
+            if inv_pin is None:
+                return None
+            s = {p: ('pos' if p == inv_pin else 'neg') for p in ins}
+        elif re.match(r'^MUX\d', func):
+            dn = 'neg' if func.endswith('I') else 'pos'
+            s = {p: ('non' if P_SELECT.match(p) else dn) for p in ins}
+        elif re.match(r'^(XOR|XNOR)', func):
+            s = {p: 'non' for p in ins}
+        elif _NEG.match(func):
+            s = {p: 'neg' for p in ins}
+        elif _POS.match(func):
+            s = {p: 'pos' for p in ins}
+        else:
+            return None
+        out[o] = s
+    return out
+
+
+def name_func(ctype):
+    b = base_name(ctype)
+    for rx, fmt in _NAME_FUNC:
+        m = rx.match(b)
+        if m:
+            g = next((x for x in m.groups() if x and x.isdigit()), '') if m.groups() else ''
+            return fmt.format(g)
+    return None
 
 
 def heuristic_kind(ctype):
     b = base_name(ctype)
-    if R_TIE.search(b):
+    if R_TIE.search(b) or R_PHYS.search(b):
         return 'const'
+    raw = ctype.split('__')[-1]
+    if R_CLKGATE2.search(raw) or (re.search(r'BWP', raw, re.I) and re.match(r'^CKND\d', b, re.I)):
+        return 'comb'      # TSMC clock NAND/NOR/AND/OR (CKND2D1BWP), not the CKND<drive> inverter
     if R_ICG.search(b):
         return 'icg'
     if R_ADD.search(b):
@@ -185,7 +260,7 @@ class CellLibrary:
             pin_dir = {p: heuristic_dir(ctype, p, kind) for p in used_pins}
             info = CellInfo(ctype, kind, pin_dir, source='heuristic')
             self._fill_roles(info, ctype)
-            if not info.outputs():
+            if not info.outputs() and not R_PHYS.search(base_name(ctype)):
                 self.warn('cell %s: no output pin recognised among %s (use --cellmap)' % (ctype, sorted(used_pins)))
         u = self._user(ctype)
         if u:
@@ -206,6 +281,7 @@ class CellLibrary:
                 info.neg_edge = bool(u['neg_edge'])
             if 'inverting' in u:
                 info.inverting = bool(u['inverting'])
+                info.sense = None          # the user's polarity wins over class-derived per-pin sense
             if 'kind' in u and 'clock_pins' not in u:
                 self._fill_roles(info, ctype, keep_dirs=True)
         for p in used_pins:
@@ -242,7 +318,21 @@ class CellLibrary:
             info.select_pins = {p for p in pins if P_SELECT.match(p) and info.pin_dir[p] == 'input'}
             info.inverting = bool(R_MUXI.search(base_name(ctype)))
         elif k == 'comb':
-            info.inverting = bool(R_INVERTING.search(base_name(ctype)))
+            info.inverting = bool(R_INVERTING.search(base_name(ctype)) or re.match(r'^(MAOI|MOAI|IND|INR)', base_name(ctype), re.I))
+        if k in ('comb', 'mux', 'inv', 'buf'):
+            info.func = {'inv': 'INV', 'buf': 'BUF'}.get(k) or name_func(ctype)
+            info.sense = heuristic_sense(info.func, info)
+            outs = info.outputs()
+            ins = [p for p, d in info.pin_dir.items() if d == 'input' and not P_POWER.match(p)]
+            nf = namefunc.name_function(ctype, ins) if k == 'comb' and len(outs) == 1 and ins else None
+            if nf:   # exact per-pin sense from the name-derived function (IND2, IAO21, AOAI211, a2bb2oi ...)
+                cls, senses, _ = logic.classify_cell({outs[0]: nf[0]})
+                if senses:
+                    cls = cls or re.sub(r'(D\d+(P\d+)?)?BWP\w*$', '', base_name(ctype).upper())   # AOAI211 etc.
+                    info.func = cls + ('?' if nf[1] == 'guess' else '')
+                    info.sense = senses
+                    ss = [v for d in senses.values() for v in d.values()]
+                    info.inverting = bool(ss) and ss.count('neg') > len(ss) / 2
 
     def _from_liberty(self, lc):
         pin_dir = {p: (d.get('dir') or 'input') for p, d in lc.pins.items()}
@@ -273,7 +363,17 @@ class CellLibrary:
                 kind = heuristic_kind(lc.name)
                 if kind not in ('mux',):
                     kind = 'comb'
+        func, sense = None, None
+        if kind in ('comb', 'mux', 'buf', 'inv'):
+            outs = [p for p, d in lc.pins.items() if d.get('dir') == 'output' and d.get('function')]
+            func, sense, _ = logic.classify_cell({p: lc.pins[p]['function'] for p in outs})
+            for p in outs:     # Liberty timing_sense wins over the evaluated function
+                if lc.pins[p].get('sense'):
+                    sense.setdefault(p, {}).update(lc.pins[p]['sense'])
+            if func and re.match(r'MUX\d', func) and kind == 'comb':
+                kind = 'mux'
         info = CellInfo(lc.name, kind, pin_dir, source='liberty', delay=lc.delay)
+        info.func, info.sense = func, sense or None
         if kind in ('flop', 'latch'):
             clk, neg, asy = lib_clock_pins(lc)
             info.clock_pins, info.neg_edge, info.async_pins = clk, neg, asy
@@ -287,12 +387,17 @@ class CellLibrary:
         elif kind == 'inv':
             info.inverting = True
         elif kind == 'mux':
-            info.select_pins = {p for p in pin_dir if P_SELECT.match(p) and pin_dir[p] == 'input'}
             outs = [p for p in pin_dir if pin_dir[p] == 'output']
-            info.inverting = bool(outs and lc.pins[outs[0]].get('function', '').strip().startswith('!'))
+            ss = (sense or {}).get(outs[0], {}) if outs else {}
+            info.select_pins = {p for p, v in ss.items() if v == 'non'} or \
+                {p for p in pin_dir if P_SELECT.match(p) and pin_dir[p] == 'input'}
+            info.inverting = (func or '').endswith('I') or \
+                bool(outs and lc.pins[outs[0]].get('function', '').strip().startswith('!'))
         elif kind == 'comb':
             outs = [p for p in pin_dir if pin_dir[p] == 'output']
-            info.inverting = bool(outs and re.match(r'\s*\(?\s*!', lc.pins[outs[0]].get('function', '')))
+            ss = [v for v in (sense or {}).get(outs[0], {}).values()] if outs else []
+            info.inverting = (bool(ss) and ss.count('neg') > len(ss) / 2) if ss else \
+                bool(outs and re.match(r'\s*\(?\s*!', lc.pins[outs[0]].get('function', '')))
         arcs = {}
         for p, d in lc.pins.items():
             if d.get('dir') == 'output' and d.get('related'):

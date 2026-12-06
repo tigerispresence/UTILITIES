@@ -63,6 +63,10 @@ Register names follow synthesis style: RTL `reg [7:0] q` becomes `q_reg[7]`..`q_
 
 1. **Sanity first**: `summary` (add `-v` if warnings > 0). Fix before trusting anything else:
    - wrong `top` → `--top`; heuristic cell types listed → give `--lib` or `--cellmap`;
+   - `gate classes` shows what each comb cell was recognised as (AOI21, OAI22, FA, HA, MUX2, NAND2+1INV ...);
+     TSMC (`...BWP...`), ARM, sky130 and generic names are understood; Liberty `function` wins when given;
+     a class ending in `?` (TSMC `IOA`, `MAOI22`, `MOAI22`, `IAOI`...) is a name-convention guess - confirm with `--lib`
+     before trusting the clock edge through it (REFERENCE §8a);
    - `unclocked_registers` > 0 or unexpected clocks → check SDC clock sources / `--define-clock`.
 2. **Clock skew analysis**
    1. `clocks` - look at max_skew, min/max stages, ICG/mux counts, inverted sinks per clock.

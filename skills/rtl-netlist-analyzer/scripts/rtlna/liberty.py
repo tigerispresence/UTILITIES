@@ -64,7 +64,7 @@ def _read(path):
 
 def parse_liberty(path, use_cache=True):
     st = os.stat(path)
-    key = hashlib.sha1(('%s|%d|%d|v2' % (os.path.abspath(path), st.st_size, int(st.st_mtime))).encode()).hexdigest()
+    key = hashlib.sha1(('%s|%d|%d|v3' % (os.path.abspath(path), st.st_size, int(st.st_mtime))).encode()).hexdigest()
     cdir = os.path.join(os.path.expanduser('~'), '.cache', 'rtlna')
     cfile = os.path.join(cdir, key + '.json')
     if use_cache and os.path.isfile(cfile):
@@ -117,6 +117,10 @@ def _parse(text):
                         for p in pins:
                             pd = cell.pins.setdefault(p, {'dir': None})
                             pd.setdefault('related', set()).update(timing.get('related', []))
+                            if timing.get('sense') and tt.startswith('combinational'):
+                                ps = pd.setdefault('sense', {})
+                                for r in timing.get('related', []):
+                                    ps[r] = timing['sense']
                             if tt in ('rising_edge', 'falling_edge'):
                                 pd.setdefault('edge_rel', set()).update(timing.get('related', []))
                     timing = None
@@ -157,6 +161,8 @@ def _parse(text):
                     timing['related'] = val.split()
                 elif name == 'timing_type':
                     timing['timing_type'] = val
+                elif name == 'timing_sense':
+                    timing['sense'] = {'positive_unate': 'pos', 'negative_unate': 'neg'}.get(val, 'non')
             elif top in ('ff', 'ff_bank') and cell.ff is not None:
                 cell.ff[name] = val
             elif top in ('latch', 'latch_bank') and cell.latch is not None:
