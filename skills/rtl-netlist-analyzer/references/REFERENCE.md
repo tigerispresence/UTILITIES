@@ -127,6 +127,39 @@ mux `MUX*`, `MX*`; adders `FA*`, `HA*`, `ADDF*`; tie `TIE*`. Output pins: `Z ZN 
 `X O GCLK ECK ...`; clock pins `CK CP CLK C` (`...N` = negative edge); async `R RN S SN CD SDN CLR PRE...`.
 Sky130-style `lib__cell` prefixes are stripped. Always check `summary` → "classified by NAME HEURISTIC".
 
+TSMC-style names (`...BWP...` suffix) are normalised first: the drive/library suffix is dropped
+(`AOI21D1BWP30P140LVT` → `AOI21`), so `CKND2BWP` is a clock inverter and `CKND2D2BWP` a clock NAND2.
+`DCAP* FILL* TAPCELL* BOUNDARY* ANTENNA*` are physical-only cells (ignored).
+
+## 8a. Gate classes and per-pin polarity
+
+Every combinational cell gets a gate class, shown in `summary` → `gate classes`:
+`INV BUF NANDn NORn ANDn ORn XORn XNORn AOIxyz OAIxyz AOxyz OAxyz MUX2 MUX2I MAJ3 MAJ3I FA HA`,
+plus `+kINV` when k inputs are inverted inside the cell (TSMC `IND2` → `NAND2+1INV`).
+
+- With Liberty, the class comes from evaluating the `function` attributes (truth table, so it does not
+  depend on the vendor's cell name or on how the expression is written), and adders are recognised from
+  their two outputs (sum = XOR3/XOR2, carry = MAJ3/AND2).
+- Per-pin polarity (unateness) for clock tracing: Liberty `timing_sense` if present, otherwise computed
+  from the function. A clock through the non-inverted pin of `IND2`, or through `AOI`/`OAI`/`NAND`, gets
+  the right edge; non-unate cells (XOR, mux select) in a clock path are reported by `check` as WARN.
+- Without Liberty, a boolean function is built from the cell name (`scripts/rtlna/namefunc.py`) and
+  classified exactly as above, so per-pin polarity is exact for these families:
+
+  | name (TSMC / sky130) | function used | class shown |
+  |---|---|---|
+  | `ND2 NR3 AN4 OR2 XOR2 XNR2`, `CKND2D* CKNR2 CKAN2 CKOR2` | plain gates | `NAND2 NOR3 ...` |
+  | `AOI21..AOI2222 OAI.. AO.. OA..`, sky130 `a21oi o311ai a2111o` | AND/OR groups by pin letter (A1 A2 \| B1 B2 \| C) | `AOI22`, `OA211` |
+  | `IND2 IND3 IND4`, `INR2..4`, `IIND3 IIND4`, `IINR..` | first 1 (I) or 2 (II) pins by letter inverted: `IND2 = !(!A1 & B1)` | `NAND2+1INV` |
+  | `IAO21 IAO22` | `!((!A1 & !A2) \| B)` (= nor(nor(A),B)) | `OA21+1INV` |
+  | `AOAI211`, `OAOI211` | `!(C & (B \| A1&A2))`, `!(C \| (B & (A1\|A2)))` | `AOAI211`, `OAOI211` |
+  | `MAOI222` | `!maj(A,B,C)` | `MAJ3I` |
+  | sky130 `a2bb2oi o2bb2ai a21boi o21bai nand2b nor4bb and3b` | pins ending `_N` inverted | `AOI22+2INV` ... |
+  | `IOA21/22`, `IAOI21 IOAI21 IIAOI.. IIOAI..`, `MAOI22`, `MOAI22` | convention differs between libraries - shown with `?` (e.g. `AOI22+2INV?`) | verify with `--lib` |
+
+  `MAOI22` is taken as `!((A1&A2) | !(B1|B2))` and `MOAI22` as `!((A1|A2) & !(B1&B2))`; some libraries
+  define them differently, so treat a `?` class as a hint and give the `.lib` when polarity matters.
+
 ## 9. Performance
 
 ~160k cells / 10k flops parse + elaborate in ≈9 s and ≈650 MB on a laptop. `paths` is linear in the

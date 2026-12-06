@@ -192,7 +192,9 @@ def summary_data(ctx):
     src = Counter(c.info.source for c in nl.cells)
     heur = Counter(c.ctype for c in nl.cells if c.info.source == 'heuristic')
     regkinds = Counter(r.kind for r in nl.regs)
+    funcs = Counter(c.info.func for c in nl.cells if c.info.func)
     return dict(
+        gate_classes=dict(funcs.most_common()),
         top=d.top, files=len(ctx.files), modules_parsed=len(ctx.modules),
         hier_instances=len(d.hier), leaf_cells=len(nl.cells), nets=nl.N,
         inputs=len(nl.pi), outputs=len(nl.po), cell_kinds=dict(kinds), cell_info_source=dict(src),
@@ -211,14 +213,17 @@ def cmd_summary(args, ctx):
         lines.append('%-22s %s' % (k, s[k]))
     lines.append('%-22s %s' % ('cell kinds', ', '.join('%s=%d' % kv for kv in sorted(s['cell_kinds'].items()))))
     lines.append('%-22s %s' % ('cell info from', ', '.join('%s=%d' % kv for kv in sorted(s['cell_info_source'].items()))))
+    if s['gate_classes']:
+        lines.append('%-22s %s' % ('gate classes', ', '.join('%s=%d' % kv for kv in s['gate_classes'].items())))
     lines.append('%-22s %s' % ('registers', ', '.join('%s=%d' % kv for kv in sorted(s['registers'].items()))))
     lines.append('%-22s %s' % ('clocks', ', '.join(s['clocks'])))
     if s['heuristic_cell_types']:
         lines.append('\nCell types classified by NAME HEURISTIC (verify, or give --lib / --cellmap):')
         for t, n in s['heuristic_cell_types'].items():
             ci = next(c.info for c in ctx.nl.cells if c.ctype == t)
-            lines.append('  %-28s x%-6d kind=%-8s outs=%s clk=%s' % (t, n, ci.kind, ','.join(ci.outputs()),
-                                                                   ','.join(sorted(ci.clock_pins))))
+            lines.append('  %-28s x%-6d kind=%-8s outs=%s clk=%s%s' % (t, n, ci.kind, ','.join(ci.outputs()),
+                                                                     ','.join(sorted(ci.clock_pins)),
+                                                                     ' class=%s' % ci.func if ci.func else ''))
     if ctx.warnings:
         lines.append('\nWarnings (first 15 of %d):' % len(ctx.warnings))
         lines += ['  ' + w for w in ctx.warnings[:15]]

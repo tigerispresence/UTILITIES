@@ -222,8 +222,9 @@ function rshape(el,mctx,path){
   const props=[];const ps={};for(const x of [...it.ch].reverse())for(const s of Object.values(x.sects.Property||{}))for(const [rk,r] of s.rows){ps[rk]={...(ps[rk]||{}),...Object.fromEntries(Object.entries(r.cells).filter(e=>e[1]!=null))}}
   for(const [rk,c] of Object.entries(ps)){if(c.Value!=null&&c.Value!=='')props.push([c.Label||rk.replace(/^Prop\./,''),c.Value])}
   ITEMS.push({k,name:n.name||m?.name||'',master:D.masters.get(mid)?.name||'',text,W,H,px,py,props,path:path+'/'+n.id,oneD:!!C(it,'BeginX')});
-  let s=`<g data-k="${k}" transform="${tr}">`;
+  let s=`<g data-k="${k}" transform="${tr}">`,linePts=null;
   for(const g of geoms(it)){if(g.cells.NoShow==='1')continue;const p=gpath(g,W,H,sx,sy);if(!p.d)continue;
+    if(!linePts)linePts=p.pts;
     const nf=g.cells.NoFill==='1'||p.open||fp===0,nl=g.cells.NoLine==='1'||lp===0;
     s+=`<path d="${p.d}" fill="${nf?'none':fc}"${!nf&&ft?` fill-opacity="${f5(1-ft)}"`:''} stroke="${nl?'none':lc}" stroke-width="${f5(lw)}"${dash} stroke-linejoin="round" stroke-linecap="round"/>`;
     if(!nl&&p.pts.length>1){for(const [key,a,b] of [['EndArrow',p.pts.at(-2),p.pts.at(-1)],['BeginArrow',p.pts[1],p.pts[0]]]){const v=num(C(it,key,'L'),0);if(!v)continue;
@@ -232,13 +233,21 @@ function rshape(el,mctx,path){
   const ch=n.kids.length?n.kids:(m?.kids||[]);
   for(const c of ch)s+=rshape(c,mid,path+'/'+n.id);
   if(text.trim()){
-    const tw=dim('TxtWidth',W,sx),th=dim('TxtHeight',H,sy),tpx=dim('TxtPinX',W/2,sx),tpy=dim('TxtPinY',H/2,sy),tlx=dim('TxtLocPinX',tw/2,sx),tly=dim('TxtLocPinY',th/2,sy),ta=num(C(it,'TxtAngle'),0);
+    let tw=dim('TxtWidth',W,sx),th=dim('TxtHeight',H,sy),tpx=dim('TxtPinX',W/2,sx),tpy=dim('TxtPinY',H/2,sy),tlx=dim('TxtLocPinX',tw/2,sx),tly=dim('TxtLocPinY',th/2,sy),ta=num(C(it,'TxtAngle'),0);
+    if(C(it,'BeginX')!=null&&n.cells.TxtPinX==null&&linePts&&linePts.length>1){
+      /* connector with no stored text position: Visio puts the label upright at the middle of the line */
+      const segs=linePts.slice(1).map((b,i)=>[linePts[i],b]),half=segs.reduce((a,[p,q])=>a+Math.hypot(q[0]-p[0],q[1]-p[1]),0)/2;
+      let run=0,mx=linePts[0][0],my=linePts[0][1];
+      for(const [p,q] of segs){const d=Math.hypot(q[0]-p[0],q[1]-p[1]);if(d&&run+d>=half){const f=(half-run)/d;mx=p[0]+(q[0]-p[0])*f;my=p[1]+(q[1]-p[1])*f;break}run+=d}
+      tpx=mx;tpy=my;ta=-ang;tw=Math.max(tw,1);th=Math.max(th,0.25);tlx=tw/2;tly=th/2}
     const size=Math.max(num(R(it,'Character','Size','T'),0.1667),0.01),tc=col(R(it,'Character','Color','T'))||'#000',st=num(R(it,'Character','Style','T'),0),bold=!!(st&1);
     const ha=num(R(it,'Paragraph','HorzAlign','T'),1),va=num(C(it,'VerticalAlign','T'),1);
     const mg=k2=>num(C(it,k2,'T'),0.0556),lm=mg('LeftMargin'),rm=mg('RightMargin'),tm=mg('TopMargin'),bm=mg('BottomMargin');
     const lines=wrap(text,tw-lm-rm,size,bold),lh=size*1.2,tot=lines.length*lh;
     const y0=va===0?tm:va===2?th-bm-tot:(th-tot)/2,x=ha===0?lm:ha===2?tw-rm:tw/2,anc=ha===0?'start':ha===2?'end':'middle';
-    s+=`<g transform="translate(${f5(tpx)} ${f5(tpy)})${ta?` rotate(${f5(ta*180/Math.PI)})`:''} translate(${f5(-tlx)} ${f5(th-tly)}) scale(1 -1)"><text font-size="${f5(size)}" fill="${tc}" text-anchor="${anc}"${bold?' font-weight="600"':''}${st&2?' font-style="italic"':''}${st&4?' text-decoration="underline"':''} font-family="${FONT}">`
+    const bk=C(it,'TextBkgnd'),bkc=bk&&bk!=='0'?col(bk):null,bkt=num(C(it,'TextBkgndTrans'),0);
+    s+=`<g transform="translate(${f5(tpx)} ${f5(tpy)})${ta?` rotate(${f5(ta*180/Math.PI)})`:''} translate(${f5(-tlx)} ${f5(th-tly)}) scale(1 -1)">`
+      +(bkc?`<rect x="0" y="0" width="${f5(tw)}" height="${f5(th)}" fill="${bkc}"${bkt?` fill-opacity="${f5(1-bkt)}"`:''}/>`:'')+`<text font-size="${f5(size)}" fill="${tc}"${!bkc&&C(it,'BeginX')!=null?` stroke="#fff" stroke-width="${f5(size*0.3)}" paint-order="stroke" stroke-linejoin="round"`:''} text-anchor="${anc}"${bold?' font-weight="600"':''}${st&2?' font-style="italic"':''}${st&4?' text-decoration="underline"':''} font-family="${FONT}">`
       +lines.map((l,i)=>`<tspan x="${f5(x)}" y="${f5(y0+lh*i+lh/2)}" dominant-baseline="central">${esc(l)||' '}</tspan>`).join('')+`</text></g>`}
   return s+'</g>'}
 
@@ -373,6 +382,14 @@ function sample(){
 }
 /* the r: prefix in the sample needs a namespace for DOMParser */
 const fixNs=F=>{for(const k in F)if(F[k]&&/r:id/.test(F[k])&&!/xmlns:r=/.test(F[k]))F[k]=F[k].replace(/^<(\w+)/,'<$1 xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"');return F};
+/* a .vsdx embedded in this page (written by visio-mcp next to the diagram) opens instead of the sample */
+const emb=document.getElementById('vsdx-data');
+if(emb&&emb.textContent.trim()){
+  const bin=atob(emb.textContent.replace(/\s+/g,'')),u8=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++)u8[i]=bin.charCodeAt(i);
+  const name=emb.dataset.name||'diagram.vsdx';
+  openFile(new File([u8],name)).then(()=>document.fonts?.ready.then(()=>{if($('#fname').textContent===name)page(cur)}));
+}else
 try{load(fixNs(sample()));tabs();page(0);document.fonts?.ready.then(()=>{if($('#fname').textContent==='Sample diagram')page(cur)})}catch(e){note('Sample failed to load: '+e.message,true)}
 }
 </script>

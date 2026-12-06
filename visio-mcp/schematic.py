@@ -14,21 +14,27 @@ import json
 import re
 from dataclasses import dataclass, field
 
+import cellfunc
 from vsdx_writer import ConnSpec, Geom, Page, ShapeSpec
 
 K = 0.5523  # 원호를 3차 베지어로 근사할 때의 제어점 비율
 
+PHYS = re.compile(r"^(dcap|decap|fill|gfill|filler|tapcell|tap\d|welltap|endcap|boundary|antenna|tapvpwrvgnd|diode|corner)",
+                  re.I)
+ADDER = re.compile(r"^(fa\d|ha\d|fa_|ha_|fax|hax|fa$|ha$|fah|addf|addh|fadd|hadd|fulladd|halfadd|cmpr|cmpe|ficon|fcicon|fcsicon|fici|fcsi)",
+                   re.I)
+POWER = re.compile(r"^(vpwr|vgnd|vpb|vnb|vdd\w*|vss\w*|vbp|vbn|vnw|vpw|vpp|vbb|gnd|pwr|kapwr|lowlvpwr|vpwrin)$", re.I)
 PRIMS = ("and", "or", "nand", "nor", "xor", "xnor", "not", "buf")
-OUT_PIN = re.compile(r"^(y\w*|z\w*|q\w*|o|out\w*|so|co|do|dout)$", re.I)
+OUT_PIN = re.compile(r"^(y\w*|z\w*|q\w*|o|out\w*|so|co|do|dout|x|gclk|eck|enclk|gck|clkout|cko)$", re.I)
 FLOP_ROLE = {
     "d": "D", "si": "SI", "ti": "SI", "sd": "SI", "se": "SE", "te": "SE", "scan_en": "SE",
-    "clk": "CLK", "ck": "CLK", "cp": "CLK", "c": "CLK", "clock": "CLK", "g": "EN", "en": "EN", "e": "EN", "gn": "EN",
+    "clk": "CLK", "ck": "CLK", "cp": "CLK", "cpn": "CLK", "ckn": "CLK", "clkn": "CLK", "c": "CLK", "clock": "CLK", "g": "EN", "en": "EN", "e": "EN", "gn": "EN",
     "q": "Q", "qn": "QN", "qb": "QN", "q_n": "QN", "nq": "QN", "so": "SO",
     "r": "R", "rn": "R", "rb": "R", "rst": "R", "rstn": "R", "reset": "R", "clr": "R", "clrn": "R", "cdn": "R",
     "s": "S", "sn": "S", "sb": "S", "set": "S", "pre": "S", "prn": "S", "sdn": "S",
 }
 MUX_ROLE = {"d0": "D0", "i0": "D0", "a": "D0", "a0": "D0", "d1": "D1", "i1": "D1", "b": "D1", "a1": "D1",
-            "s": "S", "s0": "S", "sel": "S", "y": "Y", "z": "Y", "o": "Y", "out": "Y", "x": "Y"}
+            "s": "S", "s0": "S", "sel": "S", "y": "Y", "z": "Y", "zn": "Y", "o": "Y", "out": "Y", "x": "Y"}
 
 
 # ---------------------------------------------------------------- 넷리스트
@@ -40,6 +46,8 @@ class Cell:
     label: str  # 원래 셀 종류 이름 (표시용)
     pins: dict[str, str]  # 핀 → 넷 (순서 유지)
     outs: list[str]
+    func: str = ""  # 논리 함수 (Liberty 문법) — 기호를 함수에서 그릴 때
+    func_src: str = ""  # liberty | name | guess
 
 
 @dataclass
@@ -51,10 +59,38 @@ class Netlist:
     warnings: list[str] = field(default_factory=list)
 
 
+def _base(cell_type: str) -> str:
+    """라이브러리 접두어·접미어를 뗀 셀 이름 (소문자).
+    sky130_fd_sc_hd__and2_2 → and2_2, TSMC ND2D1BWP30P140 → nd2, CKND2BWP → ckn, CKND2D4BWP → cknd2."""
+    t = cell_type.split("__")[-1].lower()
+    if "bwp" in t:
+        t = re.sub(r"(d\d+(p\d+)?)?bwp\w*$", "", t)
+    return t
+
+
+# TSMC·ARM 등 표준 셀 이름 → 기본 게이트 (AOI·OAI·가산기 등 복합 셀은 이름 상자로 그린다)
+ICG = r"^(?:ck(?:ln|lh)q|icg|clkgate|clk_gate|ckgt|ckgate|clkgt|s?dlclkp|tlatn\w*ca|cg[lp][np]|preicg|latchgate|gck)"
+CPLX = re.compile(r"^(?:(aoi|oai|ao|oa)(\d{2,4})|([ao])(\d{2,4})(oi|ai|o|a)(?:_\d+)?$)", re.I)
+_STD = [(ICG, "icg"), (CPLX.pattern, "cplx"), (ADDER.pattern, "adder"),
+        (r"^(?:ck)?mux[234]n|^(?:ck)?mux[34]|^mxi\d", "muxn"),
+        (r"^(buft|bufz|tbuf|bufif|invt|tinv|einv|ebuf|notif|ibufz)", "tri"),
+        (r"^(tie(h|l|hi|lo|0|1)?$|tie_?(hi|lo)|conb|logic[01])", "tie"),
+        (r"^(del\d|dly\d|dlygate|dlymetal|clkdlybuf|clkdlyinv|dlbuf|dl\d{2})", "delay"),
+        (r"^(?:ck)?(?:nd|nand)\d", "nand"), (r"^(?:ck)?(?:nr|nor)\d", "nor"), (r"^(?:ck)?(?:xnr|xnor)\d", "xnor"),
+        (r"^(?:ck)?xor\d", "xor"), (r"^(?:ck)?(?:an|and)\d", "and"), (r"^(?:ck)?or\d", "or"),
+        (r"^(?:inv|ckn$|ckinv|clkinv|iv$)", "not"), (r"^(?:buff?|ckb$|ckbd|clkbuf|ckbuf)", "buf"),
+        (r"^(?:ck)?mux\dn|^mxi", "box"), (r"^(?:ck)?mux2", "mux2"), (r"^l[hn]\w*q|^lat", "latch")]
+
+
 def _kind(cell_type: str, pins: list[str]) -> str:
     t = cell_type.lower()
     if t in PRIMS:
         return t
+    b = _base(cell_type)
+    for rx, kind in _STD:
+        if re.match(rx, b):
+            return kind
+    t = b
     if t in ("inv", "inverter") or re.match(r"^(inv|not)", t):
         return "not"
     if re.match(r"^(buf|buffer)", t):
@@ -65,8 +101,8 @@ def _kind(cell_type: str, pins: list[str]) -> str:
     if "latch" in t or re.match(r"^(lat|dl[hl]?\b|dlat)", t):
         return "latch"
     low = {p.lower() for p in pins}
-    if re.match(r"^(s?dff|fd|flop|scan|edff|dfr|dfs)", t) or (
-            {"d", "q"} <= low and low & {"ck", "clk", "cp", "c", "clock"}):
+    if re.match(r"^(s?dff|fd|flop|scan|edff|dfr|dfs|s?e?df[a-z]*q|s?dfn)", t) or (
+            {"d", "q"} <= low and low & {"ck", "clk", "cp", "c", "clock", "cpn", "ckn", "clkn"}):
         return "dff"
     if re.match(r"^mux2?(\b|_|x|\d)", t) or t == "mux":
         return "mux2"
@@ -75,6 +111,7 @@ def _kind(cell_type: str, pins: list[str]) -> str:
 
 def _norm_net(s: str) -> str:
     s = re.sub(r"\s+", "", s)
+    s = s[1:] if s.startswith("\\") else s  # Verilog 이스케이프 이름 \divider.out → divider.out
     return s
 
 
@@ -86,8 +123,81 @@ def _cell(name: str, cell_type: str, pins: dict[str, str], outs: list[str] | Non
         elif kind == "mux2":
             outs = [p for p in pins if MUX_ROLE.get(p.lower()) == "Y"]
         else:
-            outs = [p for p in pins if OUT_PIN.match(p)]
-    return Cell(name, kind, cell_type.upper() if kind == "box" else cell_type, pins, outs)
+            outs = [p for p in pins if OUT_PIN.match(p)
+                    or (ADDER.match(_base(cell_type)) and re.match(r"^(s|sum|s\d|sn|con|cout)$", p, re.I))]
+    c = Cell(name, kind, cell_type, pins, outs)
+    if kind in ("box", "cplx", "nand", "nor", "and", "or") and cell_type.lower() not in PRIMS:
+        ins = [p for p in pins if p not in outs]
+        nf = cellfunc.name_function(cell_type, ins) if len(outs) == 1 else None
+        if nf:
+            c.func, c.func_src = nf
+            c.kind = kind_from_func(c.func, ins)
+    if c.kind == "box":
+        c.label = cell_type.upper()
+    return c
+
+
+def kind_from_func(func: str, ins: list[str]) -> str:
+    """한 출력 함수 → 그림 종류: 기본 게이트, 'tree'(게이트 나무), mux2, 'maj', 'box'."""
+    try:
+        e = cellfunc.parse_expr(func)
+        tree = cellfunc.merge_xor(cellfunc.to_tree(e))
+    except (ValueError, IndexError, KeyError):
+        return "box"
+    if cellfunc.read_once(tree):
+        if tree.op == "var":
+            return "not" if tree.inv else "buf"
+        flat = all(k.op == "var" and not k.inv for k in tree.kids)
+        if flat:
+            return {"and": "nand", "or": "nor", "xor": "xnor"}[tree.op] if tree.inv else tree.op
+        return "tree"
+    sp = cellfunc.special_kind(e, cellfunc.variables(e))
+    if sp in ("xor", "xnor"):
+        return sp
+    if sp == "mux2":
+        return "mux2"
+    return sp if sp in ("maj", "maji", "mux2i") else "box"
+
+
+def apply_liberty(nl: Netlist, lib_text: str) -> int:
+    """Liberty 함수·핀 방향으로 셀 종류를 다시 정한다. 바꾼 셀 수를 돌려준다."""
+    lib = cellfunc.liberty_cells(lib_text)
+    low = {k.lower(): v for k, v in lib.items()}
+    n = 0
+    for i, c in enumerate(nl.cells):
+        info = lib.get(c.label) or low.get(c.label.lower())
+        if not info:
+            continue
+        outs = [p for p in c.pins if p in info["outs"] or info["dirs"].get(p) == "output"]
+        ins = [p for p in c.pins if p not in outs]
+        n += 1
+        if info["seq"] in ("ff", "latch", "icg"):
+            kind = {"ff": "dff", "latch": "latch", "icg": "icg"}[info["seq"]]
+            nl.cells[i] = Cell(c.name, kind, c.label, c.pins, outs or c.outs)
+            continue
+        funcs = {o: info["outs"][o] for o in outs if o in info["outs"]}
+        named = _kind(c.label, list(c.pins))
+        if named in ("tri", "delay", "muxn", "adder", "icg"):   # 전용 기호가 함수 나무보다 읽기 쉽다
+            nl.cells[i] = Cell(c.name, named, c.label, c.pins, outs or c.outs)
+            continue
+        if not ins:
+            nl.cells[i] = Cell(c.name, "tie", c.label, c.pins, outs)
+            continue
+        if len(funcs) == 1 and len(outs) == 1:
+            f = next(iter(funcs.values()))
+            k = kind_from_func(f, ins)
+            try:
+                used = {v.lower() for v in cellfunc.variables(cellfunc.parse_expr(f))}
+            except (ValueError, IndexError):
+                used = set()
+            if {p.lower() for p in ins} - used:   # 함수에 안 나오는 입력(3상태 인에이블 등) → 상자
+                k = "box"
+            nl.cells[i] = Cell(c.name, k, c.label.upper() if k in ("box", "maj", "maji", "mux2i") else c.label, c.pins, outs, f, "liberty")
+        elif len(outs) == 2 and ADDER.match(_base(c.label)):
+            nl.cells[i] = Cell(c.name, "adder", c.label, c.pins, outs)
+        else:
+            nl.cells[i] = Cell(c.name, "box", c.label.upper(), c.pins, outs or c.outs)
+    return n
 
 
 def parse_json(text: str) -> Netlist:
@@ -140,7 +250,8 @@ def parse_verilog(text: str) -> Netlist:
             nm = re.sub(r"^(wire|reg|logic|signed)\s+", "", nm.strip())
             nm = re.sub(r"\[[^\]]*\]\s*", "", nm).strip()
             if re.fullmatch(r"\w+", nm):
-                (nl.inputs if direction == "input" else nl.outputs).append(nm)
+                if not POWER.match(nm):  # 전원 포트(VPWR·VGND…)는 그리지 않는다
+                    (nl.inputs if direction == "input" else nl.outputs).append(nm)
 
     # ANSI 포트 목록: "input A, input B, output [3:0] Y"
     current = None
@@ -170,15 +281,17 @@ def parse_verilog(text: str) -> Netlist:
             else:
                 nl.warnings.append(f"assign 식은 그리지 않았습니다: {stmt[:80]}")
             continue
-        im = re.match(r"^(\w+)\s*(?:#\s*\((?:[^()]|\([^()]*\))*\)\s*)?(\w+)?\s*(?:\[[^\]]*\])?\s*\((.*)\)$", stmt, re.S)
+        im = re.match(r"^(\w+)\s*(?:#\s*\((?:[^()]|\([^()]*\))*\)\s*)?(\\\S+|\w+)?\s*(?:\[[^\]]*\])?\s*\((.*)\)$", stmt, re.S)
         if not im:
             nl.warnings.append(f"이해하지 못한 문장: {stmt[:80]}")
             continue
-        ctype, name, args = im.group(1), im.group(2) or f"{im.group(1)}_{len(nl.cells) + 1}", im.group(3)
+        ctype, name, args = im.group(1), (im.group(2) or f"{im.group(1)}_{len(nl.cells) + 1}").lstrip("\\"), im.group(3)
+        if not args.strip() or PHYS.match(_base(ctype)):
+            continue  # 연결 없는 셀·물리 전용 셀(DCAP·FILL·TAP 등)은 그리지 않는다
         if args.strip().startswith("."):
             pins = {}
             for pm in re.finditer(r"\.(\w+)\s*\(\s*((?:[^()]|\([^()]*\))*?)\s*\)", args):
-                if pm.group(2):
+                if pm.group(2) and not POWER.match(pm.group(1)):
                     pins[pm.group(1)] = _norm_net(pm.group(2))
             nl.cells.append(_cell(name, ctype, pins))
         else:
@@ -252,12 +365,13 @@ def _or(g: Geom, x0: float, bw: float, depth: float) -> Geom:
             .curve(x0, 0, x0 + depth, 0.75, x0 + depth, 0.25))
 
 
-def gate_symbol(kind: str, n_in: int) -> tuple[ShapeSpec, list[tuple[float, float]], tuple[float, float]]:
-    """기본 게이트 도형과 입력 핀들, 출력 핀 (비율 좌표)."""
+def gate_symbol(kind: str, n_in: int, body_w: float | None = None,
+                body_h: float | None = None, stubs_on: bool = True) -> tuple[ShapeSpec, list[tuple[float, float]], tuple[float, float]]:
+    """기본 게이트 도형과 입력 핀들, 출력 핀 (비율 좌표). body_w·body_h로 크기를 정할 수 있다 (복합 게이트 안쪽용)."""
     invert = kind in ("nand", "nor", "xnor", "not")
     n_in = max(1, n_in)
-    w = GATE_W + (2 * BUBBLE if invert else 0)
-    h = max(0.5, 0.18 * n_in + 0.14) if kind not in ("not", "buf") else 0.42
+    w = (body_w or GATE_W) + (2 * BUBBLE if invert else 0)
+    h = body_h or (max(0.5, 0.18 * n_in + 0.14) if kind not in ("not", "buf") else 0.42)
     bw = 1 - (2 * BUBBLE / w if invert else 0)
     s = ShapeSpec(w=w, h=h, line_pt=1.25)
     body = Geom()
@@ -278,7 +392,7 @@ def gate_symbol(kind: str, n_in: int) -> tuple[ShapeSpec, list[tuple[float, floa
     else:  # not, buf
         body.poly([(0, 0), (bw, 0.5), (0, 1)])
     s.geoms.insert(0, body)
-    if stubs.rows:
+    if stubs.rows and stubs_on:
         s.geoms.append(stubs)
     if invert:
         rx, ry = BUBBLE / w, BUBBLE / h
@@ -292,11 +406,12 @@ def _label(x, y, text, align=1, size=6.5, w=0.5, h=0.16) -> ShapeSpec:
 
 
 def box_symbol(title: str, left: list[tuple[str, str]], right: list[tuple[str, str]],
-               top: list[tuple[str, str]], bottom: list[tuple[str, str]], clock: set[str]):
+               top: list[tuple[str, str]], bottom: list[tuple[str, str]], clock: set[str],
+               bubbles: set[str] = frozenset()):
     """핀 이름이 붙은 상자 (플립플롭·래치·일반 셀). 각 목록은 (핀 이름, 표시 이름).
     돌려주는 pins: 핀 이름 → 비율 좌표."""
     rows = max(len(left), len(right), 2)
-    w = max(1.0, 0.09 * max([len(t) for t in [title]] + [0]) + 0.6)
+    w = max(1.0, 0.075 * max([len(t) for t in title.split("\n")] + [0]) + 0.6)
     h = max(0.8, 0.24 * rows + 0.3)
     body = ShapeSpec(x=w / 2, y=h / 2, w=w, h=h, text=title, font_pt=7, line_pt=1.25, valign=1)
     g = Geom().poly([(0, 0), (1, 0), (1, 1), (0, 1)])
@@ -312,6 +427,10 @@ def box_symbol(title: str, left: list[tuple[str, str]], right: list[tuple[str, s
                 rx = 0.0 if side == "L" else 1.0
                 pins[pin] = (rx, ry)
                 lx = 0.06 + 0.25 if side == "L" else w - 0.06 - 0.25
+                if pin in bubbles and side == "L":  # 낮은 쪽이 활성 (음 에지 클록·LN 래치 인에이블)
+                    r = 0.035
+                    pins[pin] = (-2 * r / w, ry)
+                    body.geoms.append(Geom().ellipse(-r / w, ry, r / w, r / h))
                 if pin in clock:
                     tri = 0.09
                     g2 = Geom(fill=False).move(0, ry + tri / h).to(tri * 1.2 / w, ry).to(0, ry - tri / h)
@@ -328,6 +447,213 @@ def box_symbol(title: str, left: list[tuple[str, str]], right: list[tuple[str, s
     place(top, "T")
     place(bottom, "B")
     return group, pins
+
+
+def _wire_child(w: float, h: float, segs: list[list[tuple[float, float]]], dots=()) -> list[ShapeSpec]:
+    """기호 안쪽 선 (인치 좌표 꺾은선들) → 자식 도형들."""
+    g = Geom(fill=False)
+    for pts in segs:
+        g.move(pts[0][0] / w, pts[0][1] / h)
+        for x, y in pts[1:]:
+            g.to(x / w, y / h)
+    out = [ShapeSpec(x=w / 2, y=h / 2, w=w, h=h, fill=None, line_pt=1.0, geoms=[g])]
+    for x, y in dots:
+        r = 0.025
+        out.append(ShapeSpec(x=x, y=y, w=2 * r, h=2 * r, fill="#000000", line="#000000", line_pt=0.5,
+                             geoms=[Geom().ellipse(0.5, 0.5, 0.5, 0.5)]))
+    return out
+
+
+def _place(child: ShapeSpec, x0: float, cy: float) -> ShapeSpec:
+    child.x, child.y = x0 + child.w / 2, cy
+    return child
+
+
+ICG_CLK = re.compile(r"^(cp|ck|clk|c|clkin|clk_in|clki)$", re.I)
+ICG_TE = re.compile(r"^(te|se|sce|scan_en|test_en|tst)$", re.I)
+
+
+def icg_symbol(label: str, ins: list[str], outs: list[str]):
+    """통합 클록 게이트: (E | TE) → 래치(클록 반전일 때 통과) → AND(클록) → 게이트된 클록.
+    CKLH 계열(하강 에지형)은 래치가 클록 높을 때 통과하고 OR로 합친다."""
+    neg_type = bool(re.match(r"^cklh", _base(label)))
+    clk = next((p for p in ins if ICG_CLK.match(p)), None)
+    te = next((p for p in ins if ICG_TE.match(p)), None)
+    en = [p for p in ins if p not in (clk, te)]
+    w, h = 1.9, 1.15
+    kids: list[ShapeSpec] = []
+    segs: list[list[tuple[float, float]]] = []
+    dots = []
+    pins: dict[str, tuple[float, float]] = {}
+    y_e, y_te, y_ck = 0.86, 0.66, 0.16
+    lat_x, lat_w, lat_y0, lat_y1 = 0.72, 0.42, 0.5, 1.0   # 래치 상자 (인치)
+    d_y, g_y, q_y = 0.86, 0.62, 0.74
+    # 바깥 테두리 (점선) 과 이름
+    frame = ShapeSpec(x=w / 2, y=h / 2, w=w, h=h, fill="#FFFFFF", line_pt=0.75, dash=True,
+                      geoms=[Geom().poly([(0, 0), (1, 0), (1, 1), (0, 1)])])
+    kids.append(frame)
+    kids.append(_label(0.32, h - 0.1, "ICG", 0, size=6, w=0.5))
+    # 입력 쪽: 인에이블 (+테스트 인에이블 → OR)
+    d_src = None
+    if en and te:
+        pins[en[0]] = (0.0, y_e / h)
+        pins[te] = (0.0, y_te / h)
+        og, o_in, _ = gate_symbol("or", 2, 0.3, 0.3)
+        ocy = (y_e + y_te) / 2
+        kids.append(_place(og, 0.25, ocy))
+        for (rx, ry), py in zip(o_in, (y_e, y_te)):
+            gy = ocy + (ry - 0.5) * 0.3
+            bx = 0.25 + _back_x(ry, 0.2) * 0.3 + 0.005
+            segs.append([(0.0, py), (0.14, py), (0.14, gy), (bx, gy)])
+        d_src = (0.55, ocy)
+    elif en:
+        pins[en[0]] = (0.0, d_y / h)
+        d_src = (0.0, d_y)
+    for extra in en[1:]:
+        pins[extra] = (0.0, 0.4 / h)
+    if d_src:
+        segs.append([d_src, (0.62, d_src[1]), (0.62, d_y), (lat_x, d_y)])
+    # 래치
+    lat = ShapeSpec(x=lat_x + lat_w / 2, y=(lat_y0 + lat_y1) / 2, w=lat_w, h=lat_y1 - lat_y0, text="LAT",
+                    font_pt=5.5, line_pt=1.0, geoms=[Geom().poly([(0, 0), (1, 0), (1, 1), (0, 1)])])
+    kids.append(lat)
+    kids.append(_label(lat_x + 0.06, d_y, "D", 0, size=5, w=0.12, h=0.12))
+    kids.append(_label(lat_x + 0.06 + (0.05 if not neg_type else 0), g_y, "G", 0, size=5, w=0.12, h=0.12))
+    kids.append(_label(lat_x + lat_w - 0.06, q_y, "Q", 2, size=5, w=0.12, h=0.12))
+    if not neg_type:  # 클록 낮을 때 통과: G 앞 반전 동그라미
+        r = 0.035
+        kids.append(ShapeSpec(x=lat_x - r, y=g_y, w=2 * r, h=2 * r, line_pt=1.0,
+                              geoms=[Geom().ellipse(0.5, 0.5, 0.5, 0.5)]))
+    # 클록: 래치 G 와 출력 게이트로 갈라진다
+    gate_kind = "or" if neg_type else "and"
+    ag, a_in, _ = gate_symbol(gate_kind, 2, 0.4, 0.36)
+    ax, acy = 1.32, 0.42
+    kids.append(_place(ag, ax, acy))
+    top_y, bot_y = acy + (a_in[0][1] - 0.5) * 0.36, acy + (a_in[1][1] - 0.5) * 0.36
+    bx_top = ax + (_back_x(a_in[0][1], 0.2) * 0.4 if gate_kind == "or" else 0) + 0.005
+    bx_bot = ax + (_back_x(a_in[1][1], 0.2) * 0.4 if gate_kind == "or" else 0) + 0.005
+    if clk:
+        pins[clk] = (0.0, y_ck / h)
+        g_end = lat_x - (0.07 if not neg_type else 0)
+        segs.append([(0.0, y_ck), (1.2, y_ck), (1.2, bot_y), (bx_bot, bot_y)])
+        segs.append([(0.5, y_ck), (0.5, g_y), (g_end, g_y)])
+        dots.append((0.5, y_ck))
+    segs.append([(lat_x + lat_w, q_y), (1.24, q_y), (1.24, top_y), (bx_top, top_y)])
+    segs.append([(ax + 0.4, acy), (w, acy)])
+    kids += _wire_child(w, h, segs, dots)
+    for p, (rx, ry) in list(pins.items()):
+        kids.append(_label(0.125, ry * h + 0.06, p, 0, size=5, w=0.3, h=0.12))
+    for o in outs:
+        pins[o] = (1.0, acy / h)
+    group = ShapeSpec(w=w, h=h, fill=None, line=None, line_pt=None, children=kids)
+    return group, pins
+
+
+def _bubble(x: float, y: float, r: float = 0.04) -> ShapeSpec:
+    return ShapeSpec(x=x, y=y, w=2 * r, h=2 * r, fill="#FFFFFF", line_pt=1.0,
+                     geoms=[Geom().ellipse(0.5, 0.5, 0.5, 0.5)])
+
+
+def tree_symbol(tree, outs: list[str], pin_map: dict[str, str]):
+    """논리 함수 나무(입력이 한 번씩만 나오는 함수)를 게이트로 그린다.
+    잎(입력)은 위→아래 한 줄씩, 게이트는 깊이별 열에, 반전 입력은 게이트 입구의 동그라미로."""
+    pitch, top_m, x_lab = 0.2, 0.14, 0.3
+    gw, colgap, rb = 0.4, 0.3, 0.04
+    leaves = tree.leaves()
+    h = len(leaves) * pitch + 2 * top_m
+    lv: dict[int, int] = {}
+
+    def level(nd) -> int:
+        lv[id(nd)] = 0 if nd.op == "var" else 1 + max(level(k) for k in nd.kids)
+        return lv[id(nd)]
+
+    top = level(tree)
+    colw = gw + 2 * BUBBLE + colgap
+    pins: dict[str, tuple[float, float]] = {}
+    kids_out: list[ShapeSpec] = []
+    segs: list[list[tuple[float, float]]] = []
+    y = h - top_m - pitch / 2
+    out_at: dict[int, tuple[float, float]] = {}   # 노드 → 출력 끝 (x, y)
+    for lf in leaves:
+        pin = pin_map[lf.name]
+        pins[pin] = (0.0, y / h)
+        out_at[id(lf)] = (0.0, y)
+        kids_out.append(_label(0.095, y + 0.06, pin, 0, size=5, w=0.3, h=0.12))
+        y -= pitch
+
+    def place(nd):
+        if nd.op == "var":
+            return
+        for k in nd.kids:
+            place(k)
+        ys = [out_at[id(k)][1] for k in nd.kids]
+        n = len(nd.kids)
+        gh = max(0.32, (max(ys) - min(ys)) * (n + 1) / max(n - 1, 1)) if n > 1 else 0.32
+        gh = min(gh, max(ys) - min(ys) + pitch * 0.95) if n > 1 else gh
+        cy = (max(ys) + min(ys)) / 2
+        kind = {"and": "nand", "or": "nor", "xor": "xnor"}[nd.op] if nd.inv else nd.op
+        g, g_in, _ = gate_symbol(kind, n, gw, gh)
+        gx = x_lab + 0.1 + (lv[id(nd)] - 1) * colw
+        kids_out.append(_place(g, gx, cy))
+        need = [i for i, k in enumerate(nd.kids)
+                if abs(out_at[id(k)][1] - (cy + (g_in[i][1] - 0.5) * gh)) > 1e-6]
+        order = sorted(need, key=lambda i: -abs(out_at[id(nd.kids[i])][1] - cy))
+        rank = {i: r for r, i in enumerate(order)}
+        for i, k in enumerate(nd.kids):
+            sx, sy = out_at[id(k)]
+            ty = cy + (g_in[i][1] - 0.5) * gh
+            back = _back_x(g_in[i][1], 0.2) * gw if nd.op in ("or", "xor") else 0.0
+            ex = gx + back + 0.005
+            if k.op == "var" and k.inv:          # 반전 입력: 게이트 입구에 동그라미
+                kids_out.append(_bubble(ex - rb, ty, rb))
+                ex -= 2 * rb
+            if i in rank:
+                jx = gx - 0.08 - 2 * rb - 0.05 * (len(order) - 1 - rank[i])
+                segs.append([(sx, sy), (jx, sy), (jx, ty), (ex, ty)])
+            else:
+                segs.append([(sx, sy), (ex, ty)])
+        out_at[id(nd)] = (gx + g.w, cy)
+
+    place(tree)
+    w, oy = out_at[id(tree)]
+    kids_out += _wire_child(w, h, segs)
+    for o in outs:
+        pins[o] = (1.0, oy / h)
+    return ShapeSpec(w=w, h=h, fill=None, line=None, line_pt=None, children=kids_out), pins
+
+
+TRI_EN = re.compile(r"^(oe|oen|oeb|oe_b|en|enb|en_b|e|tn|te|te_b|g|gn|ena|c)$", re.I)
+
+
+def tri_symbol(label: str, ins: list[str], outs: list[str]):
+    """3상태 버퍼·인버터: 삼각형 + 위쪽 인에이블 핀 (낮은 쪽 활성이면 동그라미)."""
+    inv = bool(re.match(r"^(invt|tinv|einv|notif|ibufz)", _base(label)))
+    en = next((p for p in ins if TRI_EN.match(p)), ins[-1] if len(ins) > 1 else None)
+    data = [p for p in ins if p != en]
+    spec, in_pts, out_pt = gate_symbol("not" if inv else "buf", max(1, len(data)))
+    pins = dict(zip(data, in_pts))
+    for o in outs:
+        pins[o] = out_pt
+    if en:
+        low = en.lower() in ("oen", "oeb", "oe_b", "enb", "en_b", "tn", "te_b", "gn")
+        r = 0.035
+        y0 = 0.8 + (2 * r / spec.h if low else 0)      # 삼각형 윗변(x=0.4에서 y≈0.8)까지 내려오는 인에이블 선
+        spec.geoms.append(Geom(fill=False).move(0.4, y0).to(0.4, 1.0))
+        if low:
+            spec.geoms.append(Geom().ellipse(0.4, 0.8 + r / spec.h, r / spec.w, r / spec.h))
+        pins[en] = (0.4, 1.0)
+    return spec, pins
+
+
+def tie_symbol(label: str, outs: list[str]):
+    """타이 셀: 출력마다 상수 1·0 상자."""
+    b = _base(label)
+    hi = bool(re.search(r"(h|hi|1)$", re.sub(r"_\d+$", "", b))) or "hi" in b
+    right = [(o, o) for o in outs]
+    title = "TIE\n" + ("1" if hi else "0") if len(outs) == 1 else "TIE"
+    if len(outs) > 1:   # sky130 conb: HI·LO
+        right = [(o, f"{o}={1 if re.match(r'^(hi|h|one|tieh)', o, re.I) else 0}") for o in outs]
+    return box_symbol(title, [], right, [], [], set())
 
 
 def mux_symbol():
@@ -381,6 +707,39 @@ def _cell_node(c: Cell) -> Node:
             role = MUX_ROLE.get(p.lower())
             pts[p] = roles.get(role, (0.0, 0.5))
         spec.text, spec.text_below, spec.font_pt = c.name, True, 7
+    elif c.kind == "tree" and c.func and (tp := _tree_for(c, ins)):
+        spec, pts = tree_symbol(tp[0], c.outs, tp[1])
+        spec.text, spec.text_below, spec.font_pt = c.name, True, 7
+    elif c.kind == "tri":
+        spec, pts = tri_symbol(c.label, ins, c.outs)
+        spec.text, spec.text_below, spec.font_pt = c.name, True, 7
+    elif c.kind == "delay" and len(ins) == 1:
+        spec, in_pts, out_pt = gate_symbol("not" if re.search(r"inv", _base(c.label)) else "buf", 1)
+        spec.children = [_label(0.24, spec.h / 2, "DLY", 1, size=5, w=0.3, h=0.12)]
+        pts = {ins[0]: in_pts[0], **{o: out_pt for o in c.outs}}
+        spec.text, spec.text_below, spec.font_pt = c.name, True, 7
+    elif c.kind == "tie" and not ins:
+        spec, pts = tie_symbol(c.label, c.outs)
+        spec.text, spec.text_below, spec.font_pt = c.name, True, 7
+    elif c.kind in ("maj", "maji", "mux2i", "muxn"):
+        name = {"maj": "MAJ", "maji": "MAJ (inv)", "mux2i": "MUX2 (inv)"}.get(c.kind, "")
+        title = f"{name}\n{c.label}" if name else c.label.upper()
+        sel = [p for p in ins if re.match(r"^(s\d*|sel\d*)$", p, re.I)]
+        spec, pts = box_symbol(title, [(p, p) for p in ins if p not in sel] + [(p, p) for p in sel],
+                               [(p, p) for p in c.outs], [], [], set())
+        spec.text, spec.text_below, spec.font_pt = c.name, True, 7
+    elif c.kind == "icg":
+        spec, pts = icg_symbol(c.label, ins, c.outs)
+        spec.text, spec.text_below, spec.font_pt = c.name, True, 7
+    elif c.kind == "adder":
+        fam = "HA" if re.match(r"^(ha|addh|hadd|halfadd)", _base(c.label)) else \
+            "4:2" if re.match(r"^(cmpr|cmpe)", _base(c.label)) else "FA"
+        carry_in = [p for p in ins if re.match(r"^(ci|cin|c|ici|cx)$", p, re.I)]
+        left = [(p, p) for p in ins if p not in carry_in] + [(p, p) for p in carry_in]
+        sums = [p for p in c.outs if re.match(r"^(s|sum|s\d|sn)$", p, re.I)]
+        right = [(p, p) for p in sums] + [(p, p) for p in c.outs if p not in sums]
+        spec, pts = box_symbol(f"Σ {fam}\n{c.label}", left, right, [], [], set())
+        spec.text, spec.text_below, spec.font_pt = c.name, True, 7
     elif c.kind in ("dff", "latch"):
         left, right, top, bottom, clock = [], [], [], [], set()
         order = {"S": -1, "D": 0, "SI": 1, "SE": 2, "EN": 3, "R": 10}  # 셋·리셋도 왼쪽 (선이 테두리를 타지 않게)
@@ -408,6 +767,19 @@ def _cell_node(c: Cell) -> Node:
     order = list(pts)
     spec.pins = [pts[p] for p in order]
     return Node(c.name, "cell", spec, {p: (i, *pts[p]) for i, p in enumerate(order)}, c.label)
+
+
+def _tree_for(c: Cell, ins: list[str]):
+    """셀 함수 → (게이트 나무, 함수 변수 → 핀 이름). 핀이 맞지 않으면 None."""
+    try:
+        tree = cellfunc.merge_xor(cellfunc.to_tree(cellfunc.parse_expr(c.func)))
+    except (ValueError, IndexError, KeyError):
+        return None
+    by_low = {p.lower(): p for p in ins}
+    names = [lf.name for lf in tree.leaves()]
+    if len(names) != len(set(names)) or {n.lower() for n in names} != set(by_low):
+        return None
+    return tree, {n: by_low[n.lower()] for n in names}
 
 
 def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False) -> tuple[Page, dict]:
@@ -788,6 +1160,7 @@ def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False) -> tu
 
     expected = []
     routes_by_net: dict[str, list[list[tuple[float, float]]]] = {}
+    conns_by_net: dict[str, list[ConnSpec]] = {}
     for net, dkey, dpin, lkey, lpin, wp in plans:
         dn, ln = nodes[dkey], nodes[lkey]
         p0, p1 = dn.pin_xy(dpin), ln.pin_xy(lpin)
@@ -811,10 +1184,18 @@ def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False) -> tu
             route.append(b)
         route.append(clean[-1])
         conn = ConnSpec(route=route, src=(dn.spec, dn.pins[dpin][0]), dst=(ln.spec, ln.pins[lpin][0]),
-                        data=[("넷", net)], line_pt=1.0, text=net if label_nets else "")
+                        data=[("넷", net)], line_pt=1.0)
         page.connect(conn)
+        conns_by_net.setdefault(net, []).append(conn)
         expected.append((dn.spec.id, ln.spec.id, net))
         routes_by_net.setdefault(net, []).append(route)
+
+    # 넷 이름은 넷마다 한 번만: 가장 긴 가로 구간을 가진 선에 붙인다 (갈래마다 붙이면 겹친다)
+    if label_nets:
+        def _longest_h(c):
+            return max((abs(b[0] - a[0]) for a, b in zip(c.route, c.route[1:]) if abs(a[1] - b[1]) < 1e-6), default=0.0)
+        for net, cs in conns_by_net.items():
+            max(cs, key=_longest_h).text = net
 
     # 갈림점에 점 찍기: 한 점에서 같은 넷의 선이 세 방향 이상으로 나가면 갈림점
     dots = 0

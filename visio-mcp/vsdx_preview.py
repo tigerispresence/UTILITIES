@@ -535,6 +535,11 @@ def _draw_shape(el, parent, ctx: _Ctx, img, draw, mctx=None):
         patch = Image.new("RGBA", (cw, chh), (0, 0, 0, 0))
         pd = ImageDraw.Draw(patch)
         ox, oy = (cw - bw) / 2, (chh - bh) / 2
+        bk = _cell(doc, chain, "TextBkgnd", "T")
+        bkc = _color(bk) if bk not in (None, "", "0") else None
+        if bkc:  # 글자 바탕색 (연결선 이름이 선에 묻히지 않게)
+            pd.rectangle([ox, oy, ox + bw - 1, oy + bh - 1],
+                         fill=_rgba(bkc, 1 - _num(_cell(doc, chain, "TextBkgndTrans", "T"), 0)))
         y0 = oy + (tm * s if va == 0 else bh - bm * s - tot if va == 2 else (bh - tot) / 2)
         for i, line in enumerate(lines):
             lwid = font.getlength(line)

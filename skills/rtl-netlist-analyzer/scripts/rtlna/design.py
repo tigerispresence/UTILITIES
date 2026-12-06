@@ -636,6 +636,8 @@ class Design:
                                 pairs.append((p, [('id', p, 0)]))
                     continue
                 pairs.append((pin, [('id', pin, 0)] if toks == 'implicit' else toks))
+        elif not conns:
+            pairs = []         # no connections at all (filler / decap / tap cells)
         else:
             if mod is not None:
                 order = mod.port_order
@@ -774,6 +776,7 @@ class Netlist:
         self.bwd = [[] for _ in range(N)]
         self.cfwd = defaultdict(list)       # clock-only arcs (ICG CK -> GCLK)
         self.cbwd = defaultdict(list)
+        self.arc_sense = {}                 # (cell, in_net, out_net) -> 'pos'|'neg'|'non' (Liberty per-pin sense)
         self.drivers = defaultdict(list)    # net -> [(cell, pin)]
         self.loads = defaultdict(list)
         self.regs = []
@@ -831,6 +834,7 @@ class Netlist:
             outs = [p for p in c.pins if info.pin_dir.get(p) in ('output', 'inout')]
             ins = [p for p in c.pins if info.pin_dir.get(p, 'input') in ('input', 'inout')]
             for o in outs:
+                sm = info.sense.get(o) if info.sense else None
                 rel = info.arcs.get(o) if info.arcs else None
                 srcs = [p for p in ins if p != o and (rel is None or p in rel)]
                 if rel is not None and not srcs:
@@ -841,6 +845,8 @@ class Netlist:
                             if inn != on and inn not in self.const and inn not in disabled:
                                 self.fwd[inn].append((on, ci))
                                 self.bwd[on].append((inn, ci))
+                                if sm and sm.get(p):
+                                    self.arc_sense[(ci, inn, on)] = sm[p]
         for i in self.pi:
             if i not in self.const:
                 self.start_of[i].append(('P', self.port_of_net[i]))

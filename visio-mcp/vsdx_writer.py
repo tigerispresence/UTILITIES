@@ -283,6 +283,8 @@ def _conn_xml(c: ConnSpec) -> str:
         out.append(cell("ConLineRouteExt", 1))  # 직선
     else:
         out.append(cell("ShapeRouteStyle", 1))  # 직각
+    if c.text:
+        out.append(_conn_label_xml(c, bx, by))
     out.append(_props_xml(c.data))
     rows = [f"<Row T='MoveTo' IX='1'>{cell('X', 0.0)}{cell('Y', 0.0)}</Row>"]
     for k, (x, y) in enumerate(c.route[1:], start=2):
@@ -294,6 +296,24 @@ def _conn_xml(c: ConnSpec) -> str:
     out.append(_text_xml(c.text))
     out.append("</Shape>")
     return "".join(out)
+
+
+def _conn_label_xml(c: ConnSpec, bx: float, by: float) -> str:
+    """연결선 글자 위치: 가장 긴 가로 구간의 가운데 바로 위 (가로 구간이 없으면 가장 긴 구간 옆) →
+    선이 글자를 가로지르지 않는다. 바탕색은 깔지 않는다 (짧은 구간이면 옆 도형을 가린다). 좌표는 연결선 로컬."""
+    segs = list(zip(c.route, c.route[1:]))
+    horiz = [(a, b) for a, b in segs if abs(a[1] - b[1]) < 1e-6]
+    pool = horiz or segs
+    a, b = max(pool, key=lambda s: abs(s[1][0] - s[0][0]) + abs(s[1][1] - s[0][1]))
+    tw, th = max(0.3, 0.07 * len(c.text) + 0.08), 0.16
+    mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+    if horiz:
+        my += th / 2 + 0.01           # 선 바로 위
+    else:
+        mx += tw / 2 + 0.03           # 세로선 오른쪽
+    return "".join([cell("TxtPinX", mx - bx), cell("TxtPinY", my - by), cell("TxtWidth", tw), cell("TxtHeight", th),
+                    cell("TxtLocPinX", tw / 2), cell("TxtLocPinY", th / 2), cell("TxtAngle", 0),
+                    cell("TextBkgnd", 0)])   # 템플릿 연결선 스타일의 흰 글자 바탕을 끈다 (짧은 구간에서 옆 도형을 가림)
 
 
 def _connects_xml(page: Page) -> str:
