@@ -98,12 +98,22 @@ _ocr_cache: dict[str, str] = {}
 def _allowed_dirs() -> list[Path]:
     """DOCX_ALLOWED_DIRS 환경변수로 접근 가능 디렉터리를 제한한다 (여러 개는 OS 경로 구분자로).
 
-    설정하지 않으면 홈 디렉터리 전체가 허용된다. 사내에서 쓸 때는 반드시 지정하는 것을 권장한다.
+    설정하지 않거나 비어 있으면 어떤 경로도 허용하지 않는다 (홈 전체를 열지 않도록 안전하게 거부).
     """
     raw = os.environ.get("DOCX_ALLOWED_DIRS", "")
-    if not raw:
-        return [Path.home()]
-    return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    dirs = [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    if not dirs:
+        raise ValueError(
+            "DOCX_ALLOWED_DIRS 환경변수가 설정되지 않아 파일을 열 수 없습니다.\n"
+            "읽을 폴더를 지정해 서버를 다시 등록해 주세요. 예: "
+            "claude mcp add docx -s user -e DOCX_ALLOWED_DIRS=/path/to/docs -- <python> <docx_mcp_server.py>"
+        )
+    return dirs
+
+
+def _inside(path: Path, allowed: list[Path]) -> bool:
+    """realpath로 해석된 path가 허용 디렉터리 안에 있는지."""
+    return any(path == base or base in path.parents for base in allowed)
 
 
 def _resolve(path_str: str) -> Path:
@@ -121,7 +131,7 @@ def _resolve(path_str: str) -> Path:
         path = path.resolve()
 
     allowed = _allowed_dirs()
-    if not any(path == base or base in path.parents for base in allowed):
+    if not _inside(path, allowed):
         raise ValueError(
             f"허용되지 않은 경로입니다: {path}\n"
             f"허용 범위: {', '.join(str(b) for b in allowed)}"
@@ -129,14 +139,33 @@ def _resolve(path_str: str) -> Path:
     return path
 
 
-def _docx_files(base: Path, legacy: bool = False) -> list[Path]:
+def _docx_files(base: Path, legacy: bool = False) -> tuple[list[Path], int]:
+    """폴더의 Word 파일 목록과, 허용 범위 밖을 가리켜 건너뛴 항목(링크) 수.
+
+    각 항목을 realpath로 해석해 _resolve와 같은 허용 범위 검사를 한다. 범위 밖을 가리키는 링크는
+    stat()·열기 전에 빼므로 크기·날짜·내용 어느 것도 출력되지 않는다.
+    """
     exts = EXTS + (LEGACY_EXTS if legacy else ())
-    return sorted(
-        (p for p in base.iterdir()
-         if p.suffix.lower() in exts and not p.name.startswith("~$") and p.is_file()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    allowed = _allowed_dirs()
+    files, outside = [], 0
+    for p in base.iterdir():
+        if p.suffix.lower() not in exts or p.name.startswith("~$"):
+            continue
+        try:
+            real = p.resolve()
+        except (OSError, RuntimeError):
+            outside += 1
+            continue
+        if not _inside(real, allowed):
+            outside += 1
+            continue
+        if real.is_file():
+            files.append(p)
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files, outside
+
+
+_OUTSIDE_NOTE = "※ 허용 범위 밖을 가리키는 링크 {n}개는 열지 않고 건너뛰었습니다."
 
 
 def _file_key(path: Path) -> str:
@@ -915,9 +944,12 @@ def list_docx(directory: str = "~/Downloads") -> str:
         return str(exc)
     if not base.is_dir():
         return f"디렉터리가 아닙니다: {base}"
-    files = _docx_files(base, legacy=True)
+    try:
+        files, outside = _docx_files(base, legacy=True)
+    except ValueError as exc:
+        return str(exc)
     if not files:
-        return f"{base} 에 Word 문서가 없습니다."
+        return f"{base} 에 Word 문서가 없습니다." + ("\n" + _OUTSIDE_NOTE.format(n=outside) if outside else "")
     start = time.monotonic()
     lines = [f"{base} 의 Word 문서 {len(files)}개:", ""]
     seen: list[tuple[str, str, set[str]]] = []
@@ -935,7 +967,7 @@ def list_docx(directory: str = "~/Downloads") -> str:
             pending += 1
             continue
         try:
-            doc = _load(p)
+            doc = _load(_resolve(str(p)))  # 열기 직전에 다시 허용 범위 검사 (그 사이 바뀐 링크 대비)
         except Exception as exc:
             lines.append(head + f" — {str(exc).splitlines()[0][:100] if isinstance(exc, ValueError) else type(exc).__name__}")
             continue
@@ -976,6 +1008,8 @@ def list_docx(directory: str = "~/Downloads") -> str:
         lines.append(line)
     if pending:
         lines += ["", f"※ {pending}개 파일은 아직 분석하지 않았습니다. 다시 호출하면 이어서 분석합니다."]
+    if outside:
+        lines += ["", _OUTSIDE_NOTE.format(n=outside)]
     return _clean("\n".join(lines))
 
 
@@ -1130,7 +1164,14 @@ def search_docx(query: str, path: str = "~/Downloads") -> str:
         target = _resolve(path)
     except ValueError as exc:
         return str(exc)
-    files = _docx_files(target) if target.is_dir() else [target]
+    outside = 0
+    if target.is_dir():
+        try:
+            files, outside = _docx_files(target)
+        except ValueError as exc:
+            return str(exc)
+    else:
+        files = [target]
     pat = _search_pattern(q)
     hits, start, digests, skipped, unread = [], time.monotonic(), {}, [], 0
     for f in files:
@@ -1191,6 +1232,8 @@ def search_docx(query: str, path: str = "~/Downloads") -> str:
         msg += f"\n※ 내용이 같은 사본이라 건너뜀: {', '.join(skipped[:10])}"
     if unread:
         msg += f"\n※ 시간 한도로 {unread}개 문서는 검색하지 못했습니다. 경로를 좁혀 주세요."
+    if outside:
+        msg += "\n" + _OUTSIDE_NOTE.format(n=outside)
     return _clean(msg)
 
 

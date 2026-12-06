@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import csv
 import difflib
+import functools
 import hashlib
 import io
 import os
@@ -93,12 +94,23 @@ _ocr_cache: dict[str, str] = {}
 def _allowed_dirs() -> list[Path]:
     """EXCEL_ALLOWED_DIRS 환경변수로 접근 가능 디렉터리를 제한한다 (여러 개는 OS 경로 구분자로).
 
-    설정하지 않으면 홈 디렉터리 전체가 허용된다. 사내에서 쓸 때는 반드시 지정하는 것을 권장한다.
+    설정하지 않았거나 비어 있으면 어떤 경로도 읽지 않는다 (홈 폴더 전체를 열어 두지 않기 위해).
     """
     raw = os.environ.get("EXCEL_ALLOWED_DIRS", "")
-    if not raw:
-        return [Path.home()]
-    return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    dirs = [Path(p.strip()).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    if not dirs:
+        raise ValueError(
+            "EXCEL_ALLOWED_DIRS 환경변수가 설정되지 않아 파일을 읽지 않습니다.\n"
+            "읽을 폴더를 지정해 서버를 다시 등록하세요. 예:\n"
+            "  claude mcp add excel -s user -e EXCEL_ALLOWED_DIRS=/path/to/folder -- <python> <excel_mcp_server.py>\n"
+            f"여러 폴더는 '{os.pathsep}' 로 구분합니다."
+        )
+    return dirs
+
+
+def _is_allowed(path: Path, allowed: list[Path]) -> bool:
+    """이미 realpath로 해석한 경로가 허용 폴더 안에 있는지."""
+    return any(path == base or base in path.parents for base in allowed)
 
 
 def _resolve(path_str: str) -> Path:
@@ -116,7 +128,7 @@ def _resolve(path_str: str) -> Path:
         path = path.resolve()
 
     allowed = _allowed_dirs()
-    if not any(path == base or base in path.parents for base in allowed):
+    if not _is_allowed(path, allowed):
         raise ValueError(
             f"허용되지 않은 경로입니다: {path}\n"
             f"허용 범위: {', '.join(str(b) for b in allowed)}"
@@ -137,13 +149,30 @@ def _file(path: str) -> Path:
 
 
 def _excel_files(base: Path) -> list[Path]:
-    """폴더의 스프레드시트 파일을 최신 수정순으로. Office 임시 파일(~$)은 뺀다."""
-    return sorted(
-        (p for p in base.iterdir()
-         if p.suffix.lower() in EXTS and not p.name.startswith("~$") and p.is_file()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    """폴더의 스프레드시트 파일을 최신 수정순으로. Office 임시 파일(~$)은 뺀다.
+
+    항목마다 실제 경로(realpath, 심볼릭 링크 해석)를 구해 허용 범위를 다시 확인한다.
+    허용 폴더 밖을 가리키는 링크는 목록에서 빼고 내용도 읽지 않는다.
+    돌려주는 경로는 해석된 실제 경로이며, 같은 파일을 가리키는 항목은 한 번만 남긴다.
+    """
+    allowed = _allowed_dirs()
+    found: dict[Path, None] = {}
+    for p in base.iterdir():
+        if p.suffix.lower() not in EXTS or p.name.startswith("~$"):
+            continue
+        try:
+            real = Path(os.path.realpath(p))
+        except (OSError, ValueError):
+            continue
+        if not _is_allowed(real, allowed) or real.suffix.lower() not in EXTS:
+            continue
+        try:
+            if not real.is_file():
+                continue
+        except OSError:
+            continue
+        found[real] = None
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def _file_key(path: Path) -> str:
@@ -203,12 +232,15 @@ def _num(v) -> float | None:
     """숫자 또는 숫자처럼 생긴 글자("1,234.5")를 float로. 아니면 None."""
     if isinstance(v, bool) or v is None:
         return None
-    if isinstance(v, (int, float)):
-        return float(v)
-    if isinstance(v, str):
-        s = v.strip()
-        if _NUM_RE.match(s):
-            return float(s.replace(",", ""))
+    try:
+        if isinstance(v, (int, float)):
+            return float(v)
+        if isinstance(v, str):
+            s = v.strip()
+            if _NUM_RE.match(s):
+                return float(s.replace(",", ""))
+    except OverflowError:  # 1e308을 넘는 정수
+        return float("inf") if v > 0 else float("-inf")
     return None
 
 
@@ -270,13 +302,37 @@ def _decode_text(raw: bytes) -> str:
 
 
 def _csv_value(s: str):
+    """CSV 칸은 파일에 적힌 글자 그대로 둔다 (007, 01012345678, 19자리 번호가 바뀌지 않도록).
+    숫자 비교·합계가 필요한 곳(query_sheet, sheet_stats)에서만 _num/_exact로 그때그때 바꾼다."""
     s = s.strip()
-    if not s:
+    return s or None
+
+
+_INT_RE = re.compile(r"^[-+]?(\d{1,3}(,\d{3})+|\d+)$")
+
+
+EXACT_MAX_DIGITS = 20  # 이보다 긴 정수 모양 글자는 float로 (아주 긴 숫자에서 int 변환·나눗셈 오류 방지)
+
+
+def _exact(v):
+    """_num과 같지만 20자리 이하 정수(또는 정수 모양 글자)는 int로 돌려 15자리 넘는 수도 정밀도를 잃지 않는다.
+    더 긴 숫자는 _num(float, 아주 크면 inf)으로 처리한다."""
+    if isinstance(v, bool) or v is None:
         return None
-    n = _num(s)
-    if n is not None:
-        return int(n) if n.is_integer() and "." not in s else n
-    return s
+    if isinstance(v, int):
+        if abs(v) >= 10**EXACT_MAX_DIGITS:
+            try:
+                return float(v)
+            except OverflowError:
+                return float("inf") if v > 0 else float("-inf")
+        return v
+    if isinstance(v, str):
+        t = v.strip()
+        if _INT_RE.match(t):
+            digits = t.replace(",", "").lstrip("+-")
+            if len(digits) <= EXACT_MAX_DIGITS:
+                return int(t.replace(",", ""))
+    return _num(v)
 
 
 @contextmanager
@@ -606,7 +662,20 @@ def _fingerprint(path: Path) -> dict:
 
 # ---------------------------------------------------------------- 도구
 
+def _safe(fn):
+    """도구에서 예상하지 못한 예외가 나도 MCP 오류 대신 읽을 수 있는 글자로 돌려준다 (트레이스백 없음)."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - 어떤 예외도 도구 밖으로 내보내지 않는다
+            msg = str(exc).splitlines()[0][:300] if str(exc) else ""
+            return f"처리 중 오류가 발생했습니다 ({type(exc).__name__}): {msg}".rstrip(": ")
+    return wrapper
+
+
 @mcp.tool()
+@_safe
 def list_excel(directory: str = "~/Downloads") -> str:
     """디렉터리의 스프레드시트(xlsx·xlsm·xls·csv·tsv) 목록. 파일을 열지 않고도 고를 수 있게
     시트 이름과 크기(행×열), 그리고 내용이 같거나 비슷한 다른 파일을 함께 보여준다.
@@ -677,6 +746,7 @@ def list_excel(directory: str = "~/Downloads") -> str:
 
 
 @mcp.tool()
+@_safe
 def excel_outline(path: str) -> str:
     """통합 문서의 구조만 보여준다 (값은 머리글 한 줄만). 무엇을 읽을지 정할 때 먼저 쓴다.
 
@@ -770,6 +840,7 @@ def excel_outline(path: str) -> str:
 
 
 @mcp.tool()
+@_safe
 def read_sheet(
     path: str,
     sheet: str = "",
@@ -862,6 +933,7 @@ def _table(sheets: list[Sheet], sheet: str, header_row: int):
 
 
 @mcp.tool()
+@_safe
 def sheet_stats(path: str, sheet: str = "", header_row: int = 0) -> str:
     """시트를 다 읽지 않고 열마다 요약한다: 채워진 칸 수, 값 종류, 숫자 최소·최대·평균·합계,
     날짜 범위, 글자 열의 고유값 수와 자주 나오는 값. 큰 표를 파악할 때 read_sheet보다 훨씬 적게 든다.
@@ -891,7 +963,8 @@ def sheet_stats(path: str, sheet: str = "", header_row: int = 0) -> str:
              ""]
     for c in cols:
         vals = [v[c - 1] for _, v in data if c - 1 < len(v) and _fmt(v[c - 1]) != ""]
-        nums = [n for n in (_num(v) for v in vals if not isinstance(v, (datetime, date))) if n is not None]
+        numvals = [v for v in vals if not isinstance(v, (datetime, date)) and _num(v) is not None]
+        nums = [_exact(v) for v in numvals]
         dates = [v for v in vals if isinstance(v, (datetime, date))]
         texts = [_fmt(v) for v in vals if _num(v) is None and not isinstance(v, (datetime, date, bool))]
         bools = [v for v in vals if isinstance(v, bool)]
@@ -899,8 +972,18 @@ def sheet_stats(path: str, sheet: str = "", header_row: int = 0) -> str:
         kind = " · ".join(f"{k} {n}" for k, n in kinds) if len(kinds) > 1 else (kinds[0][0] if kinds else "비어 있음")
         parts = [f"- {_col_name(header, c)} — 채움 {len(vals)}/{len(data)} · {kind}"]
         if nums:
-            mean = sum(nums) / len(nums)
-            parts.append(f"  숫자: 최소 {_fmt(min(nums))} · 최대 {_fmt(max(nums))} · 평균 {mean:,.4g} · 합계 {_fmt(sum(nums))}")
+            try:
+                total = sum(nums)
+            except (OverflowError, ValueError):
+                total = float("nan")
+            try:
+                mean = total / len(nums)
+            except (OverflowError, ValueError):
+                mean = float("inf") if total > 0 else float("-inf")
+            lo, hi = min(zip(nums, range(len(nums))))[1], max(zip(nums, range(len(nums))))[1]
+            lo_t = numvals[lo] if isinstance(numvals[lo], str) else nums[lo]  # 글자(CSV)는 적힌 그대로
+            hi_t = numvals[hi] if isinstance(numvals[hi], str) else nums[hi]
+            parts.append(f"  숫자: 최소 {_fmt(lo_t)} · 최대 {_fmt(hi_t)} · 평균 {mean:,.4g} · 합계 {_fmt(total)}")
         if dates:
             ds = sorted(d if isinstance(d, datetime) else datetime(d.year, d.month, d.day) for d in dates)
             parts.append(f"  날짜: {_fmt(ds[0])} ~ {_fmt(ds[-1])}")
@@ -961,7 +1044,7 @@ def _match(v, op: str, want: str) -> bool:
         a = v if isinstance(v, datetime) else datetime(v.year, v.month, v.day)
         b = _as_date(want)
     else:
-        a, b = _num(v), _num(want)
+        a, b = _exact(v), _exact(want)
         if a is None or b is None:
             if op in (">", "<", ">=", "<="):
                 # 숫자 조건인데 칸이 숫자가 아니면("2025–2026" 등) 크기를 비교할 수 없으므로 제외한다.
@@ -976,6 +1059,7 @@ def _cmp(a, b, op: str) -> bool:
 
 
 @mcp.tool()
+@_safe
 def query_sheet(
     path: str,
     where: str = "",
@@ -1038,6 +1122,7 @@ def query_sheet(
 
 
 @mcp.tool()
+@_safe
 def search_excel(query: str, path: str = "~/Downloads") -> str:
     """파일 하나 또는 폴더 전체의 스프레드시트에서 문구를 찾는다. 일치하는 행마다 한 줄
     (파일 › 시트!셀: 그 행의 값). 내용이 같은 사본 파일은 건너뛴다.
@@ -1132,6 +1217,7 @@ def _row_key(vals: list) -> tuple[str, ...]:
 
 
 @mcp.tool()
+@_safe
 def diff_excel(path_a: str, path_b: str, sheet: str = "", max_chars: int = 20000) -> str:
     """두 스프레드시트(버전)를 비교해 바뀐 것만 보여준다: 추가·삭제된 시트, 행 추가·삭제,
     바뀐 셀(이전 → 이후). 두 파일을 통째로 읽는 것보다 훨씬 적게 든다.
@@ -1229,6 +1315,7 @@ def diff_excel(path_a: str, path_b: str, sheet: str = "", max_chars: int = 20000
 
 
 @mcp.tool()
+@_safe
 def ocr_excel(path: str, sheet: str = "", min_size: int = OCR_MIN_EDGE) -> str:
     """시트에 붙여 넣은 그림(스크린샷·스캔·표 이미지) 속 글자를 OCR로 읽는다 (xlsx만).
     OCR 엔진은 OS에 맞게 자동 선택된다 (macOS Vision / Windows OCR / RapidOCR / Tesseract).

@@ -64,19 +64,32 @@ _ocr_cache: dict[str, str] = {}  # 그림 바이트 해시 → OCR 결과. 같�
 
 
 def _allowed_dirs() -> list[Path]:
-    """PPTX_ALLOWED_DIRS 환경변수로 접근 가능 디렉터리를 제한한다.
+    """PPTX_ALLOWED_DIRS 환경변수로 접근 가능 디렉터리를 제한한다 (여러 개는 OS 경로 구분자로).
 
-    설정하지 않으면 홈 디렉터리 전체가 허용된다. 사내에서 쓸 때는
-    반드시 지정해서 서버가 읽을 수 있는 범위를 좁히는 것을 권장한다.
+    설정하지 않았거나 비어 있으면 빈 목록을 돌려주고, 이때는 어떤 파일도 읽지 않는다
+    (홈 폴더 전체를 암묵적으로 허용하지 않는다).
     """
     raw = os.environ.get("PPTX_ALLOWED_DIRS", "")
-    if not raw:
-        return [Path.home()]
-    return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    return [Path(p.strip()).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+
+
+_NO_ALLOWED_DIRS = (
+    "PPTX_ALLOWED_DIRS 환경변수가 설정되지 않아 어떤 파일도 읽지 않습니다.\n"
+    "읽을 폴더를 지정한 뒤 서버를 다시 시작하세요 (여러 개는 '" + os.pathsep + "'로 구분). 예:\n"
+    "  claude mcp add pptx -s user -e PPTX_ALLOWED_DIRS=/Users/<you>/Downloads -- "
+    "/path/to/.venv/bin/python /path/to/pptx_mcp_server.py"
+)
+
+
+def _is_allowed(path: Path, allowed: list[Path]) -> bool:
+    """realpath로 해석된 path가 허용 폴더 안(또는 그 자체)인지."""
+    return any(path == base or base in path.parents for base in allowed)
 
 
 def _resolve(path_str: str) -> Path:
     """경로를 검증하고 해석한다. 허용 범위 밖이면 예외를 던진다."""
+    if not _allowed_dirs():
+        raise ValueError(_NO_ALLOWED_DIRS)
     path = Path(path_str).expanduser()
     if not path.is_absolute():
         for base in _allowed_dirs():
@@ -90,7 +103,7 @@ def _resolve(path_str: str) -> Path:
         path = path.resolve()
 
     allowed = _allowed_dirs()
-    if not any(path == base or base in path.parents for base in allowed):
+    if not _is_allowed(path, allowed):
         raise ValueError(
             f"허용되지 않은 경로입니다: {path}\n"
             f"허용 범위: {', '.join(str(b) for b in allowed)}"
@@ -130,19 +143,44 @@ def _search_pattern(needle: str) -> re.Pattern:
 
 
 def _pptx_files(base: Path) -> list[Path]:
-    """폴더의 PPTX 파일을 최신 수정순으로. Office 임시 파일(~$)은 뺀다."""
+    """폴더의 PPTX 파일을 최신 수정순으로. Office 임시 파일(~$)은 뺀다.
+
+    폴더 안의 심볼릭 링크가 허용 범위 밖을 가리키면 _resolve와 같은 기준(realpath)으로
+    걸러내고, 목록에도 이름을 내보이지 않는다.
+    """
+    allowed = _allowed_dirs()
     return sorted(
         # 확장자는 대소문자 무시 (macOS·Linux의 glob은 Deck.PPTX를 놓친다)
         (p for p in base.iterdir()
-         if p.suffix.lower() == ".pptx" and not p.name.startswith("~$") and p.is_file()),
+         if p.suffix.lower() == ".pptx" and not p.name.startswith("~$") and p.is_file()
+         and _is_allowed(p.resolve(), allowed)),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
 
 
+class _ReversedRange(ValueError):
+    """'5-3'처럼 끝이 시작보다 작은 범위."""
+
+
 def _parse_slides(spec: str, total: int) -> list[int]:
-    """'2,5,7' / '3-6' / '1,4-5' 형식을 슬라이드 번호 목록으로 바꾼다. 범위 밖 번호는 버린다."""
-    picked: list[int] = []
+    """'2,5,7' / '3-6' / '1,4-5' 형식을 슬라이드 번호 목록으로 바꾼다. 범위 밖 번호는 버린다.
+
+    범위는 1..total로 자르고, 이미 고른 번호는 "다음 미선택 번호" 포인터(경로 압축)로 건너뛴다.
+    그래서 범위가 크거나 같은 범위가 수십만 번 반복돼도 일은 O(조각 수 + total)이다.
+    순서는 처음 나온 순서 그대로. 끝이 시작보다 작으면 _ReversedRange를 던진다.
+    """
+    picked: list[int] = []  # 처음 나온 순서대로, 중복 없이 (최대 total개)
+    nxt: dict[int, int] = {}  # 고른 번호 n → n 이후 아직 안 고른 번호 후보
+
+    def first_free(n: int) -> int:
+        root = n
+        while root in nxt:
+            root = nxt[root]
+        while n in nxt and nxt[n] != root:  # 경로 압축
+            nxt[n], n = root, nxt[n]
+        return root
+
     for part in spec.replace(" ", "").split(","):
         if not part:
             continue
@@ -150,11 +188,38 @@ def _parse_slides(spec: str, total: int) -> list[int]:
             lo, _, hi = part.partition("-")
             a = int(lo) if lo else 1
             b = int(hi) if hi else total
-            picked.extend(range(a, b + 1))
+            if lo and hi and b < a:
+                raise _ReversedRange(part)
+            a, b = max(a, 1), min(b, total)
         else:
-            picked.append(int(part))
-    seen: set[int] = set()
-    return [n for n in picked if 1 <= n <= total and not (n in seen or seen.add(n))]
+            a = b = int(part)
+            if not 1 <= a <= total:
+                continue
+        n = first_free(a)
+        while n <= b:
+            picked.append(n)
+            nxt[n] = n + 1
+            n = first_free(n + 1)
+    return picked
+
+
+def _short(text: str, limit: int = 80) -> str:
+    """사용자 인자를 메시지에 되돌려 보여줄 때 길이를 제한한다."""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _wanted_slides(slides: str, total: int) -> list[int] | str:
+    """slides 인자를 번호 목록으로. 잘못된 형식·거꾸로 된 범위·없는 번호면 안내 문장(str)."""
+    try:
+        wanted = _parse_slides(slides, total)
+    except _ReversedRange as exc:
+        return (f"slides 범위가 거꾸로 되어 있습니다: '{_short(str(exc))}'. "
+                f"작은 번호를 앞에 쓰세요 (예: \"3-6\"). 전체 {total}장입니다.")
+    except ValueError:
+        return f"slides 형식이 잘못됐습니다: '{_short(slides)}'. 예: \"2,5,7\" 또는 \"3-6\""
+    if not wanted:
+        return f"지정한 슬라이드가 없습니다. 전체 {total}장입니다."
+    return wanted
 
 
 def _ocr_ready() -> bool:
@@ -464,17 +529,17 @@ def read_pptx(
 
     total = len(prs.slides)
     if slides.strip():
-        try:
-            wanted = _parse_slides(slides, total)
-        except ValueError:
-            return f"slides 형식이 잘못됐습니다: '{slides}'. 예: \"2,5,7\" 또는 \"3-6\""
-        if not wanted:
-            return f"지정한 슬라이드가 없습니다. 전체 {total}장입니다."
-        scope = f"슬라이드 {slides} / 전체 {total}장"
+        wanted = _wanted_slides(slides, total)
+        if isinstance(wanted, str):
+            return wanted
+        scope = f"슬라이드 {_short(slides)} / 전체 {total}장"
     else:
         first = max(1, start)
         if first > total:
             return f"슬라이드가 {total}장뿐입니다."
+        if 0 < end < first:
+            return (f"끝 슬라이드 end({end})가 시작 슬라이드 start({first})보다 작습니다. "
+                    f"start ≤ end로 지정하세요 (end=0이면 끝까지). 전체 {total}장입니다.")
         last = total if end <= 0 else min(end, total)
         wanted = list(range(first, last + 1))
         scope = f"슬라이드 {first}-{last} / 전체 {total}장"
@@ -546,10 +611,9 @@ def ocr_pptx(path: str, slides: str = "", min_size: int = OCR_MIN_EDGE) -> str:
         return str(exc)
 
     total = len(prs.slides)
-    try:
-        wanted = _parse_slides(slides, total) if slides.strip() else list(range(1, total + 1))
-    except ValueError:
-        return f"slides 형식이 잘못됐습니다: '{slides}'. 예: \"2,5,7\" 또는 \"3-6\""
+    wanted = _wanted_slides(slides, total) if slides.strip() else list(range(1, total + 1))
+    if isinstance(wanted, str):
+        return wanted
 
     slide_list = list(prs.slides)
     out = [f"# {file_path.name} — 그림 OCR ({ocr_backends.backend_name()})", ""]
@@ -634,10 +698,9 @@ def pptx_notes(path: str, slides: str = "") -> str:
         return str(exc)
 
     total = len(prs.slides)
-    try:
-        wanted = _parse_slides(slides, total) if slides.strip() else list(range(1, total + 1))
-    except ValueError:
-        return f"slides 형식이 잘못됐습니다: '{slides}'. 예: \"2,5,7\" 또는 \"3-6\""
+    wanted = _wanted_slides(slides, total) if slides.strip() else list(range(1, total + 1))
+    if isinstance(wanted, str):
+        return wanted
 
     slide_list = list(prs.slides)
     out = [f"# {file_path.name} — 발표자 노트", ""]

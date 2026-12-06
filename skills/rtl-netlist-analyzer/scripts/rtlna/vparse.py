@@ -316,6 +316,53 @@ def _apply(op, a, b):
     raise ConstError(op)
 
 
+PACKAGES = {}       # package -> {name: int | value tokens}, filled by Parser.parse_package
+TYPEDEFS = {}       # package (or '$unit') -> {typedef name: type spec}, see parse_data_type
+VAR_WIDTH = {'integer': 32, 'int': 32, 'shortint': 16, 'longint': 64, 'byte': 8, 'time': 64}
+
+
+def pkg_value(name, pkg=None, _busy=None):
+    """Value of a package constant: 'pkg::NAME', or a bare NAME searched in pkg then in all packages."""
+    if '::' in name:
+        pkg, name = name.split('::', 1)
+    tabs = [PACKAGES[pkg]] if pkg in PACKAGES else []
+    tabs += [t for k, t in PACKAGES.items() if k != pkg]
+    busy = _busy or set()
+    for tab in tabs:
+        if name in tab:
+            v = tab[name]
+            if isinstance(v, int):
+                return v
+            key = (id(tab), name)
+            if key in busy:
+                return None
+            busy.add(key)
+            owner = next((k for k, t in PACKAGES.items() if t is tab), None)
+            try:
+                r = const_eval(v, lambda nm: pkg_value(nm, owner, busy))
+            except (ConstError, ZeroDivisionError, ValueError, OverflowError):
+                return None
+            tab[name] = r
+            return r
+    return None
+
+
+def split_top(toks, sep):
+    out, cur, d = [], [], 0
+    for t in toks:
+        if t[0] == 'op' and t[1] in _OPEN:
+            d += 1
+        elif t[0] == 'op' and t[1] in (')', ']', '}'):
+            d -= 1
+        if d == 0 and t[1] == sep:
+            out.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    out.append(cur)
+    return out
+
+
 def const_eval(toks, lookup):
     """Evaluate a constant integer expression.  lookup(name) -> int or None."""
     if not toks:
@@ -353,7 +400,12 @@ def const_eval(toks, lookup):
                 if v == '$clog2':
                     return max(0, int(x - 1).bit_length())
                 return x
+            if pos[0] + 1 < n and toks[pos[0]][1] == '::':      # pkg::NAME
+                v = v + '::' + toks[pos[0] + 1][1]
+                pos[0] += 2
             val = lookup(v)
+            if val is None:
+                val = pkg_value(v)
             if val is None:
                 raise ConstError('unknown ' + v)
             return val
@@ -384,6 +436,109 @@ def const_eval(toks, lookup):
     if pos[0] != n:
         raise ConstError('trailing tokens')
     return r
+
+
+# ----------------------------------------------------------------------------- data types
+
+def parse_data_type(toks, j=0):
+    """Parse the data type of a declaration starting at toks[j].
+
+    Returns (spec, j_name, is_var, had_type).  spec is None (plain 1-bit, no packed dims) or
+    ('t', base, dims): dims = packed range token lists, outermost first; base is None (logic/bit/reg/wire),
+    ('atom', width) (int, byte, ...), ('user', pkg or None, name), ('struct', [(member spec, count)], is_union)
+    or ('enum', base spec or None, member tokens).  Widths are computed at elaboration (they may use parameters)."""
+    n = len(toks)
+    base, dims, is_var, had = None, [], False, False
+    while j < n:
+        k, v, _ = toks[j]
+        if k == 'id' and (v in NET_KW or v in TYPE_MODS):
+            had = True
+            j += 1
+        elif k == 'id' and v in VAR_KW:
+            had = True
+            if v in VAR_WIDTH:
+                base = ('atom', VAR_WIDTH[v])
+            if v != 'byte':
+                is_var = True
+            j += 1
+        elif k == 'id' and v in ('struct', 'union') and base is None:
+            had = True
+            j += 1
+            while j < n and toks[j][1] in ('packed', 'signed', 'unsigned', 'tagged'):
+                j += 1
+            if j >= n or toks[j][1] != '{':
+                break
+            e = match_close(toks, j)
+            base = ('struct', _parse_members(toks[j + 1:e]), v == 'union')
+            j = e + 1
+        elif k == 'id' and v == 'enum' and base is None:
+            had = True
+            j += 1
+            b = j
+            while j < n and toks[j][1] != '{':
+                j += 1
+            sub = parse_data_type(toks[b:j])[0] if j > b else None
+            members = []
+            if j < n:
+                e = match_close(toks, j)
+                members = toks[j + 1:e]
+                j = e + 1
+            base = ('enum', sub, members)
+        elif k == 'op' and v == '[':
+            e = match_close(toks, j)
+            dims.append(toks[j + 1:e])
+            had = True
+            j = e + 1
+        elif k == 'op' and v == '(':                 # drive strength
+            j = match_close(toks, j) + 1
+        elif k == 'op' and v == '#':                 # delay
+            j += 1
+            if j < n and toks[j][1] == '(':
+                j = match_close(toks, j) + 1
+            else:
+                j += 1
+        elif k in ID_KINDS and base is None and not dims and (k == 'esc' or v not in KEYWORDS):
+            if j + 2 < n and toks[j + 1][1] == '::' and toks[j + 2][0] in ID_KINDS:
+                base = ('user', v, toks[j + 2][1])          # pkg::type_t
+                j += 3
+                had = True
+                continue
+            m = j + 1
+            while m < n and toks[m][1] == '[':
+                m = match_close(toks, m) + 1
+            if m < n and toks[m][0] in ID_KINDS:            # type_t [dims] name
+                base = ('user', None, v)
+                j += 1
+                had = True
+                continue
+            break
+        else:
+            break
+    spec = ('t', base, dims) if (base is not None or dims) else None
+    return spec, j, is_var, had
+
+
+def _parse_members(toks):
+    """Members of a struct/union body: [(spec, number of names)]."""
+    out = []
+    for part in split_top(toks, ';'):
+        if not part:
+            continue
+        spec, j, _, _ = parse_data_type(part)
+        cnt = sum(1 for q in split_top(part[j:], ',') if q and q[0][0] in ID_KINDS)
+        if cnt:
+            out.append((spec, cnt))
+    return out
+
+
+def parse_typedef(st):
+    """`typedef <type> name;` statement tokens (starting at 'typedef') -> (name, spec) or None (forward decl)."""
+    spec, j, _, had = parse_data_type(st, 1)
+    if j < len(st) and st[j][0] in ID_KINDS and (spec is not None or had):
+        if j + 1 < len(st) and st[j + 1][1] == '[':
+            return st[j][1], ('mem',)           # unpacked typedef (memory type): not a packed width
+        return st[j][1], spec or ('t', None, [])
+    return None
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -454,6 +609,7 @@ class Module:
         self.header_params = []     # names, in order (for positional overrides)
         self.items = []
         self.functions = set()
+        self.imports = []           # packages named in `import pkg::...;` (header or body)
         self.n_insts = 0
         self.has_logic = False
 
@@ -555,11 +711,72 @@ class Parser:
                     self.skip_to_kw('endmodule')
             elif k == 'id' and v == 'primitive':
                 self.skip_to_kw('endprimitive')
-            elif k == 'id' and v in ('package', 'interface', 'program', 'class', 'config'):
+            elif k == 'id' and v == 'package':
+                try:
+                    self.parse_package()
+                except (ParseError, IndexError) as e:
+                    self.warn('package: %s' % e)
+                    self.skip_to_kw('endpackage')
+            elif k == 'id' and v in ('interface', 'program', 'class', 'config'):
                 self.skip_to_kw('end' + v)
+            elif k == 'id' and v == 'typedef':
+                td = parse_typedef(self.until(';'))
+                if td:
+                    TYPEDEFS.setdefault('$unit', {})[td[0]] = td[1]
             else:
                 self.i += 1
         return self.modules
+
+    def parse_package(self):
+        """Collect parameter/localparam values and enum members of a package (for pkg::NAME and imports)."""
+        self.next()
+        while self.peek() in ('static', 'automatic'):
+            self.i += 1
+        pkg = self.next()[1]
+        self.until(';')
+        tab = PACKAGES.setdefault(pkg, {})
+        while self.i < self.n and self.peek() != 'endpackage':
+            v = self.peek()
+            if v in ('function', 'task', 'class', 'covergroup', 'property', 'sequence'):
+                self.skip_to_kw('end' + v)
+                continue
+            st = self.until(';')
+            if not st:
+                continue
+            head = st[0][1]
+            if head in ('parameter', 'localparam'):
+                body = [x for x in st[1:] if x[1] != 'type']
+                for part in split_top(body, ','):
+                    eq = find_top(part, ('=',))
+                    if eq <= 0:
+                        continue
+                    names = [x[1] for x in part[:eq] if x[0] in ID_KINDS and x[1] not in KEYWORDS]
+                    if names:
+                        tab[names[-1]] = part[eq + 1:]
+            if head == 'typedef':
+                td = parse_typedef(st)
+                if td:
+                    TYPEDEFS.setdefault(pkg, {})[td[0]] = td[1]
+            if head == 'typedef' and any(x[1] == 'enum' for x in st):
+                k = next((q for q, x in enumerate(st) if x[1] == '{'), -1)
+                if k < 0:
+                    continue
+                inner = st[k + 1:match_close(st, k)]
+                val = 0
+                for part in split_top(inner, ','):
+                    if not part:
+                        continue
+                    eq = find_top(part, ('=',))
+                    if eq > 0:
+                        try:
+                            val = const_eval(part[eq + 1:], lambda nm: pkg_value(nm, pkg))
+                        except (ConstError, ZeroDivisionError, ValueError):
+                            pass
+                    tab[part[0][1]] = val
+                    val += 1
+        self.i += 1
+        if self.peek() == ':':
+            self.i += 2
 
     def parse_module(self):
         start = self.next()
@@ -569,7 +786,7 @@ class Parser:
         name = self.next()[1]
         mod = Module(name, self.fname, line, self.celldefine)
         while self.peek() == 'import':
-            self.until(';')
+            self._import(self.until(';'), mod)
         if self.peek() == '#':
             self.i += 1
             if self.peek() == '(':
@@ -584,13 +801,19 @@ class Parser:
             self.skip_label()
         self.modules.append(mod)
 
+    @staticmethod
+    def _import(toks, mod):
+        for q, t in enumerate(toks):
+            if t[1] == '::' and q > 0 and toks[q - 1][0] in ID_KINDS and toks[q - 1][1] not in mod.imports:
+                mod.imports.append(toks[q - 1][1])
+
     def _param_decl(self, toks, mod, header=False, local=False, items=None):
         toks = [t for t in toks if t[1] not in ('parameter', 'localparam', 'type')]
         if not toks:
             return
         eq = find_top(toks, ('=',))
-        if eq < 0:
-            return
+        if eq < 0:          # SV header parameter without a default (`parameter int unsigned N`): value must come
+            eq = len(toks)  # from the instantiation, positional or named - keep the name so the override applies
         lhs = toks[:eq]
         # name is last identifier before '=' (skip type, range)
         names = [t[1] for t in lhs if t[0] in ID_KINDS and t[1] not in KEYWORDS]
@@ -633,25 +856,8 @@ class Parser:
             if j + 2 < len(p) and p[j + 1][1] == '.' and p[j][1] not in KEYWORDS:
                 mod.port_order.append(p[-1][1])
                 continue
-            rng = None
-            while j < len(p):
-                v = p[j][1]
-                if v in NET_KW or v in TYPE_MODS or v in VAR_KW:
-                    had_type = True
-                    j += 1
-                elif v == '[':
-                    k = match_close(p, j)
-                    if rng is None:
-                        rng = p[j + 1:k]
-                    j = k + 1
-                    had_type = True
-                elif p[j][0] in ID_KINDS and j + 1 < len(p) and p[j + 1][0] in ID_KINDS:
-                    j += 1           # user type
-                    had_type = True
-                elif p[j][0] in ID_KINDS and j + 1 < len(p) and p[j + 1][1] == '::':
-                    j += 2
-                else:
-                    break
+            rng, j, _, had = parse_data_type(p, j)
+            had_type = had_type or had
             if j >= len(p):
                 continue
             name = p[j][1]
@@ -762,7 +968,15 @@ class Parser:
         elif v == 'case':
             self.warn('%s:%d: generate-case not elaborated (skipped)' % (self.fname, line))
             self.skip_to_kw('endcase')
-        elif v in ('typedef', 'import', 'export', 'timeunit', 'timeprecision', 'defparam', 'bind',
+        elif k == 'id' and v in ('struct', 'union', 'enum'):
+            self._decl(mod, items, self.until(';'), None, line)       # anonymous struct/enum variable
+        elif v == 'typedef':
+            td = parse_typedef(self.until(';'))
+            if td:
+                items.append(('typedef', td[0], td[1], line))
+        elif v == 'import':
+            self._import(self.until(';'), mod)
+        elif v in ('export', 'timeunit', 'timeprecision', 'defparam', 'bind',
                    'default', 'let', 'alias', 'nettype', 'modport', 'clocking'):
             if v == 'defparam':
                 self.warn('%s:%d: defparam ignored' % (self.fname, line))
@@ -788,42 +1002,7 @@ class Parser:
         self.until(';')
 
     def _decl(self, mod, items, toks, direction, line):
-        j = 0
-        is_var = False
-        rng = None
-        while j < len(toks):
-            t = toks[j]
-            v = t[1]
-            if v in NET_KW or v in TYPE_MODS:
-                j += 1
-            elif v in VAR_KW:
-                if v != 'byte':
-                    is_var = True
-                j += 1
-            elif v == '(':                         # strength
-                j = match_close(toks, j) + 1
-            elif v == '#':
-                j += 1
-                if j < len(toks) and toks[j][1] == '(':
-                    j = match_close(toks, j) + 1
-                else:
-                    j += 1
-            elif v == '[':
-                k = match_close(toks, j)
-                if rng is None:
-                    rng = toks[j + 1:k]
-                else:                              # multi packed dims: approximate as product
-                    rng = rng + [('op', '*', 0), ('op', '(', 0)] + toks[j + 1:k] + [('op', ')', 0)]
-                    rng = ('multi', rng)
-                j = k + 1
-            elif t[0] in ID_KINDS and j + 1 < len(toks) and toks[j + 1][1] == '::':
-                j += 2
-            elif t[0] in ID_KINDS and j + 1 < len(toks) and toks[j + 1][0] in ID_KINDS:
-                j += 1                             # user-defined type name
-            else:
-                break
-        if isinstance(rng, tuple):
-            rng = None                              # give up on multi-dim packed widths
+        rng, j, is_var, _ = parse_data_type(toks)
         for part in split_top(toks[j:]):
             if not part or part[0][0] not in ID_KINDS:
                 continue
@@ -925,9 +1104,13 @@ class Parser:
     def _instance_or_decl(self, mod, items, line):
         save = self.i
         mtype = self.next()[1]
-        if self.peek() == '::' or self.peek() == '.':
+        if self.peek() in ('::', '[', '.'):
+            # pkg::type_t name;  /  type_t [N:0] name;  (anything else: skipped)
             self.i = save
-            self.until(';')
+            toks = self.until(';')
+            spec, j, _, _ = parse_data_type(toks)
+            if spec is not None and spec[1] is not None and spec[1][0] == 'user':
+                self._typed_names(toks[j:], spec, items, line)
             return
         params = None
         if self.peek() == '#':
@@ -948,9 +1131,10 @@ class Parser:
                 # user-typed declaration:  type_t a, b;
                 self.i = save
                 toks = self.until(';')
-                for part in split_top(toks[1:]):
-                    if part and part[0][0] in ID_KINDS:
-                        items.append(('net', part[0][1], None, False, line))
+                spec, j, _, _ = parse_data_type(toks)
+                if spec is None or j < 1:
+                    spec, j = ('t', ('user', None, mtype), []), 1
+                self._typed_names(toks[j:], spec, items, line)
                 return
             conns = self._conn_list(self.group())
             items.append(('inst', mtype, iname, params, conns, line, arr))
@@ -961,6 +1145,12 @@ class Parser:
             if self.peek() == ';':
                 self.i += 1
             return
+
+    @staticmethod
+    def _typed_names(toks, spec, items, line):
+        for part in split_top(toks):
+            if part and part[0][0] in ID_KINDS:
+                items.append(('net', part[0][1], spec, len(part) > 1 and part[1][1] == '[', line))
 
     @staticmethod
     def _conn_list(toks):
@@ -1188,6 +1378,8 @@ def scan_procedural(toks):
 
 
 def parse_files(paths, defines=None, incdirs=None, warn=None):
+    PACKAGES.clear()
+    TYPEDEFS.clear()
     pp = Preprocessor(defines, incdirs, warn)
     modules = {}
     for p in paths:

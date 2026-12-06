@@ -246,8 +246,7 @@ class ClockModel:
         m = self.clocks[cd.master]
         r = cd.roots[0]
         if r in m.tree:
-            path = self.path(m, r)
-            cd.prefix = path[:-1]
+            cd.prefix = self.path(m, r)       # keeps (r, cell driving r); path() drops the duplicated r
             cd.prefix_lat = m.prefix_lat + m.tree[r][0]
             cd.prefix_stages = m.prefix_stages + m.tree[r][1]
             return
@@ -272,6 +271,8 @@ class ClockModel:
             out.append((x, t[3]))
             x = t[2]
         out.reverse()
+        if cd.prefix and out and out[0][0] == cd.prefix[-1][0]:
+            out = out[1:]        # generated-clock root: the prefix already ends at it, with its driving cell
         return list(cd.prefix) + out
 
     def latency(self, cd, net):
