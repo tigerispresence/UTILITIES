@@ -287,6 +287,8 @@ def _conn_xml(c: ConnSpec) -> str:
     rows = [f"<Row T='MoveTo' IX='1'>{cell('X', 0.0)}{cell('Y', 0.0)}</Row>"]
     for k, (x, y) in enumerate(c.route[1:], start=2):
         rows.append(f"<Row T='LineTo' IX='{k}'>{cell('X', x - bx)}{cell('Y', y - by)}</Row>")
+    # 마스터(Dynamic connector)의 모양은 3행이라, 2점 직선이면 3행째를 물려받아 엉뚱한 선이 생긴다 → 지운다
+    rows += [f"<Row T='LineTo' IX='{k}' Del='1'/>" for k in range(len(c.route) + 1, 4)]
     out.append(f"<Section N='Geometry' IX='0'>{cell('NoFill', 1)}{cell('NoLine', 0)}{cell('NoShow', 0)}"
                f"{cell('NoSnap', 0)}{cell('NoQuickDrag', 0)}{''.join(rows)}</Section>")
     out.append(_text_xml(c.text))
