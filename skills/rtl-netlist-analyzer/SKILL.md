@@ -46,7 +46,7 @@ Design inputs (same for every command):
 | `summary` | did it parse right? top, cells by kind, registers, clocks, **cell types guessed by name** |
 | `hier` | instance tree |
 | `clocks [--sinks] [--clock C]` | per clock: source, master, sinks, ICGs, muxes, inverted sinks, min/max stages and latency, tree skew, stage histogram; `--sinks` lists every register with its full clock path |
-| `skew [--from G] [--to G] [--clock C] [--same-clock] [--flag F] [--verbose-paths]` | for every register pair **connected by a data path**: launch/capture latency, skew = capture - launch, CPPR common point, divergent branch cells, data levels, flags |
+| `skew [--from G] [--to G] [--clock C] [--same-clock] [--flag F] [--verbose-paths]` | for every register pair **connected by a data path**: launch/capture latency, skew = capture - launch, CPPR common point, divergent branch cells, data levels, flags; `--json` also gives `clock_root_path` (root → common point) |
 | `paths [--from G] [--to G] [--through NET\|CELL/PIN] [--verbose-paths]` | deepest data paths with launch/capture clocks, clock relation and the SDC exception applied |
 | `pairs [--from G] [--to G] [--relation R] [--unconstrained]` | every structural start/end pair (constraint path analysis table) |
 | `cdc` | crossings between unrelated/async clocks: synchronizer chain, comb logic before sync, convergence, divergence, which constraint covers it |
@@ -115,3 +115,15 @@ Register names follow synthesis style: RTL `reg [7:0] q` becomes `q_reg[7]`..`q_
 
 More detail - option reference, JSON fields, check catalogue, cellmap format: `references/REFERENCE.md`.
 Examples to try: `examples/` (`gate_demo.v` + `demo.lib` + `gate_demo.sdc`, `rtl_demo.sv` + `rtl_demo.sdc`).
+
+## Highlighting skew paths in a Visio diagram
+
+With the visio MCP server installed, write the pairs to JSON and pass them to `create_visio_schematic`:
+
+    rtlna skew design.v --same-clock -n 0 --json > skew.json
+    create_visio_schematic(netlist=<subcircuit .v/.json>, save_path=out.vsdx, skew="skew.json",
+                           skew_pairs="_442_->_421_/D, _416_->_415_")   # or "3" = the 3 largest |skew|
+
+Each pair becomes one page: shared clock path purple, launch branch red, capture branch blue, data path
+green, an orange marker at the common point (CPPR), tinted launch/capture registers and a legend.
+Use `-n 0` so zero-skew pairs are in the file too (the default keeps the top 50 rows).

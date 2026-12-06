@@ -782,7 +782,47 @@ def _tree_for(c: Cell, ins: list[str]):
     return tree, {n: by_low[n.lower()] for n in names}
 
 
-def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False) -> tuple[Page, dict]:
+HL_COLORS = {"common": "#7B3FA0", "launch": "#D62728", "capture": "#1F77B4", "data": "#2CA02C"}
+HL_TINT = {"launch": "#FDECEC", "capture": "#E8F1FB"}
+HL_NAMES = {"common": "공통 클록 경로 (뿌리 → 갈림점)", "launch": "보내는(launch) 클록 가지",
+            "capture": "받는(capture) 클록 가지", "data": "데이터 경로"}
+
+
+def _cellname(s: str) -> str:
+    """rtlna 경로 항목 'name(type)' → name."""
+    return re.sub(r"\([^()]*\)$", "", s.strip()).lstrip("\\")
+
+
+def skew_highlight(rec: dict) -> dict:
+    """rtlna skew --json 의 한 쌍 → build_page(highlight=...) 입력."""
+    cap = rec.get("capture", "")
+    creg, _, cpin = cap.rpartition("/") if "/" in cap else (cap, "", "")
+    trunk = [_cellname(x) for x in rec.get("clock_root_path", [])]
+    return {
+        "trunk": trunk,
+        "launch": [_cellname(x) for x in rec.get("launch_branch", [])],
+        "capture": [_cellname(x) for x in rec.get("capture_branch", [])],
+        "launch_reg": rec.get("launch", ""), "capture_reg": creg, "capture_pin": cpin,
+        "common_point": rec.get("common_point") or "",
+        "summary": (f"{rec.get('launch')} → {cap}   skew {rec.get('skew')} "
+                    f"(launch {rec.get('launch_latency')} / capture {rec.get('capture_latency')}, "
+                    f"{rec.get('launch_clock')}, {rec.get('launch_edge', '')}→{rec.get('capture_edge', '')})"),
+        "flags": ", ".join(rec.get("flags") or []),
+    }
+
+
+def _recolor(spec: ShapeSpec, color: str, tint: str | None = None, width: float = 2.0):
+    if spec.line is not None and spec.line_pt is not None:
+        spec.line = color
+        spec.line_pt = max(spec.line_pt, width)
+    if tint and spec.fill == "#FFFFFF" and spec.text:
+        spec.fill = tint
+    for ch in spec.children:
+        _recolor(ch, color, tint, width)
+
+
+def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False,
+               highlight: dict | None = None) -> tuple[Page, dict]:
     warnings = list(nl.warnings)
     nodes: dict[str, Node] = {}
     for name in nl.inputs:
@@ -1161,6 +1201,7 @@ def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False) -> tu
     expected = []
     routes_by_net: dict[str, list[list[tuple[float, float]]]] = {}
     conns_by_net: dict[str, list[ConnSpec]] = {}
+    conns_by_pair: dict[tuple[str, str], list] = {}
     for net, dkey, dpin, lkey, lpin, wp in plans:
         dn, ln = nodes[dkey], nodes[lkey]
         p0, p1 = dn.pin_xy(dpin), ln.pin_xy(lpin)
@@ -1187,6 +1228,7 @@ def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False) -> tu
                         data=[("넷", net)], line_pt=1.0)
         page.connect(conn)
         conns_by_net.setdefault(net, []).append(conn)
+        conns_by_pair.setdefault((dkey, lkey), []).append((conn, lpin))
         expected.append((dn.spec.id, ln.spec.id, net))
         routes_by_net.setdefault(net, []).append(route)
 
@@ -1223,10 +1265,143 @@ def build_page(nl: Netlist, page_name: str = "", label_nets: bool = False) -> tu
                                    geoms=[Geom().ellipse(0.5, 0.5, 0.5, 0.5)]))
                 dots += 1
 
+    if highlight:
+        warnings += _apply_highlight(nl, page, nodes, conns_by_pair, highlight, width, height)
+
     kinds: dict[str, int] = {}
     for c in nl.cells:
         kinds[c.label.upper()] = kinds.get(c.label.upper(), 0) + 1
     info = {"cells": len(nl.cells), "kinds": kinds, "inputs": len(nl.inputs), "outputs": len(nl.outputs),
             "nets": len(set(drivers) | set(loads)), "wires": len(plans), "feedback": len(back), "dots": dots,
-            "columns": len(cols), "warnings": warnings, "expected": expected, "size": (width, height)}
+            "columns": len(cols), "warnings": warnings, "expected": expected, "size": (page.width, page.height)}
     return page, info
+
+
+def _apply_highlight(nl: Netlist, page: Page, nodes: dict, conns_by_pair: dict, hl: dict,
+                     width: float, height: float) -> list[str]:
+    """스큐 경로 강조: 공통 클록 경로·launch/capture 가지·데이터 경로 색칠, 갈림점 표시, 범례."""
+    warn = []
+    key = {}
+    for k, nd in nodes.items():
+        if k.startswith("cell:"):
+            key[k[5:].split("#")[0]] = k
+    cells = {c.name: c for c in nl.cells}
+
+    def keys(names):
+        out = []
+        for n in names:
+            if n in key:
+                out.append(key[n])
+            else:
+                warn.append(f"강조할 셀 '{n}'이(가) 그림에 없습니다")
+        return out
+
+    trunk = keys(hl.get("trunk", []))
+    lreg, creg = hl.get("launch_reg", ""), hl.get("capture_reg", "")
+    chains = []
+    # 클록 뿌리 포트: 첫 클록 셀(공통 경로가 없으면 각 가지의 첫 셀)로 들어가는 입력 포트
+    first = trunk[0] if trunk else None
+    root = None
+    for (a, b), cs in conns_by_pair.items():
+        if a.startswith("in:") and b in ([first] if first else keys(hl.get("launch", [])[:1] + hl.get("capture", [])[:1])):
+            root = a
+    head = ([root] if root else []) + trunk
+    if head:
+        chains.append(("common", head))
+    tail = head[-1:] if head else []
+    lb = keys(hl.get("launch", []))
+    cb = keys(hl.get("capture", []))
+    chains.append(("launch", tail + lb + keys([lreg] if lreg else [])))
+    chains.append(("capture", tail + cb + keys([creg] if creg else [])))
+    # 데이터 경로: launch 레지스터 출력 → (조합 셀) → capture 레지스터 핀, 가장 짧은 길
+    if lreg in cells and creg in cells:
+        sinks: dict[str, list[tuple[str, str]]] = {}
+        for c in nl.cells:
+            for p, n in c.pins.items():
+                if p not in c.outs:
+                    sinks.setdefault(n, []).append((c.name, p))
+        start = cells[lreg]
+        prev = {lreg: None}
+        queue = [lreg]
+        found = False
+        while queue and not found:
+            cur = queue.pop(0)
+            c = cells[cur]
+            if cur != lreg and c.kind in ("dff", "latch"):
+                continue
+            for o in c.outs:
+                for nm, p in sinks.get(c.pins[o], []):
+                    if nm == creg and (not hl.get("capture_pin") or p == hl["capture_pin"]):
+                        prev[nm] = cur
+                        found = True
+                        break
+                    if nm not in prev:
+                        prev[nm] = cur
+                        queue.append(nm)
+                if found:
+                    break
+        if found:
+            path, n = [], creg
+            while n is not None:
+                path.append(n)
+                n = prev[n]
+            chains.append(("data", keys(path[::-1])))
+        del start
+    marked = set()
+    for role, chain in chains:
+        col = HL_COLORS[role]
+        for a, b in zip(chain, chain[1:]):
+            for conn, lpin in conns_by_pair.get((a, b), []):
+                if role == "data" and b == chain[-1] and hl.get("capture_pin") and lpin != hl["capture_pin"]:
+                    continue
+                if role in ("launch", "capture") and b == chain[-1] and b.startswith("cell:"):
+                    c = cells.get(b[5:].split("#")[0])
+                    if c and FLOP_ROLE.get(lpin.lower()) not in ("CLK", "EN") and c.kind in ("dff", "latch"):
+                        continue   # 레지스터의 클록 핀으로 들어가는 선만
+                conn.line, conn.line_pt = col, 2.25
+        for k in chain:
+            if k.startswith("cell:") and k not in marked and k not in (keys([lreg]) + keys([creg])):
+                if role == "data" and k in (head + lb + cb):
+                    continue
+                _recolor(nodes[k].spec, col)
+                marked.add(k)
+    # 강조한 선은 맨 나중에 그려 같은 넷의 다른 갈래 선에 가려지지 않게
+    page.conns.sort(key=lambda c: c.line != "#000000")
+    for r, role in ((lreg, "launch"), (creg, "capture")):
+        if r in key:
+            _recolor(nodes[key[r]].spec, HL_COLORS[role], HL_TINT[role], 2.5)
+    # 갈림점(공통점) 표시: 공통 경로 마지막 셀(또는 뿌리 포트)의 출력 핀 옆 동그라미 + 글자
+    if tail:
+        nd = nodes[tail[0]]
+        out_pin = next((p for p, v in nd.pins.items() if v[1] >= 0.99), None)
+        if out_pin:
+            x, y = nd.pin_xy(out_pin)
+            r = 0.09
+            page.add(ShapeSpec(x=x + 0.12, y=y, w=2 * r, h=2 * r, fill="#FFB000", line="#7B3FA0", line_pt=1.5,
+                               geoms=[Geom().ellipse(0.5, 0.5, 0.5, 0.5)],
+                               data=[("강조", "공통점 (CPPR)"), ("넷", hl.get("common_point", ""))]))
+            page.add(ShapeSpec(x=x + 0.12, y=y - 0.22, w=1.8, h=0.2, text=f"공통점 {hl.get('common_point', '')}",
+                               fill=None, line=None, line_pt=None, font_pt=7, bold=True, text_color="#7B3FA0"))
+    # 범례
+    lines = [("", hl.get("summary", ""))] + ([("", "flags: " + hl["flags"])] if hl.get("flags") else [])
+    lines += [(role, HL_NAMES[role]) for role, ch in chains if len(ch) > 1 or role == "data"]
+    lw, lh = max(4.6, 0.06 * max(len(x) for _, x in lines) + 0.6), 0.26 * len(lines) + 0.5
+    grow = lh + 0.25                      # 범례 자리: 페이지를 위로 늘리고 제목도 함께 올린다
+    page.height = height + grow
+    for s in page.shapes:
+        if s.bold and s.text == nl.name and s.y > height - 0.5:
+            s.y += grow
+    lx, ly = min(width - lw / 2 - 0.3, 0.4 + 3.2 + lw / 2), height + lh / 2 + 0.05
+    page.add(ShapeSpec(x=lx, y=ly, w=lw, h=lh, fill="#FFFFFF", line="#666666", line_pt=0.75,
+                       geoms=[Geom().poly([(0, 0), (1, 0), (1, 1), (0, 1)])]))
+    page.add(ShapeSpec(x=lx, y=ly + lh / 2 - 0.17, w=lw - 0.2, h=0.22, text="클록 스큐 경로", fill=None, line=None,
+                       line_pt=None, font_pt=8, bold=True, text_align=0))
+    yy = ly + lh / 2 - 0.45
+    for role, text in lines:
+        if role:
+            page.add(ShapeSpec(x=lx - lw / 2 + 0.35, y=yy, w=0.4, h=0.02, fill=None, line=HL_COLORS[role], line_pt=3,
+                               geoms=[Geom(fill=False).move(0, 0.5).to(1, 0.5)]))
+        page.add(ShapeSpec(x=lx + (0.25 if role else 0), y=yy, w=lw - (0.75 if role else 0.25), h=0.22, text=text,
+                           fill=None, line=None, line_pt=None, font_pt=7, text_align=0))
+        yy -= 0.26
+    return list(dict.fromkeys(warn))

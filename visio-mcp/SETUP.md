@@ -81,6 +81,11 @@ Windows:
   - liberty="a.lib,b.lib"를 주면 셀 함수·핀 방향·플립플롭/래치/ICG 여부를 Liberty에서 읽습니다 (이름 추측보다 우선).
     IOA·IAOI·IOAI·MAOI22·MOAI22는 라이브러리마다 정의가 달라, Liberty 없이 그리면 결과에 "이름으로 미루어 그린 셀"로 알려 줍니다.
   - label_nets=true면 넷 이름을 넷마다 한 번, 가장 긴 가로 구간 바로 위에 붙입니다 (선과 겹치지 않음).
+  - skew=<rtlna skew --json 결과 경로>를 주면 스큐 쌍마다 페이지를 하나씩 만들어 강조합니다:
+    공통 클록 경로(뿌리 → 갈림점) 보라, launch 클록 가지 빨강, capture 클록 가지 파랑, 데이터 경로 초록,
+    갈림점(CPPR 공통점)에 주황 동그라미와 넷 이름, launch·capture 레지스터는 옅은 빨강·파랑 바탕, 위쪽에 범례(쌍·skew·flags).
+    skew_pairs="3"(|skew| 큰 순서로 3쌍, 기본) 또는 "_442_->_421_/D, u1/q_reg"(이름이 맞는 쌍만).
+    예: rtlna skew design.v --same-clock -n 0 --json > skew.json → create_visio_schematic(..., skew="skew.json")
   - 배치·배선: 입력 → 출력 순서로 왼→오른쪽 열, 직각 배선, 갈림점에 점, 되먹임(플립플롭·래치 루프)은 위·아래로 우회.
     선은 모두 게이트 핀(연결점)에 붙어 있어 Visio에서 게이트를 옮기면 선이 따라옵니다.
   - 도형 데이터: 게이트 = 셀·이름·핀(핀=넷), 선 = 넷 이름. read_visio로 다시 읽으면 넷리스트가 그대로 나옵니다.

@@ -856,6 +856,7 @@ class Analyzer:
             launch_stages=lst, capture_stages=cst,
             common_point=nl.name(common) if common is not None else None,
             cppr_common_latency=round(comm_lat, 4) if comm_lat is not None else None,
+            clock_root_path=['%s(%s)' % (nl.cells[ci].name, nl.cells[ci].ctype) for _, ci in pl[1:k] if ci is not None],
             launch_branch=['%s(%s)' % (c.name, c.ctype) for c in bl],
             capture_branch=['%s(%s)' % (c.name, c.ctype) for c in bc],
             launch_edge='fall' if linv else 'rise', capture_edge='fall' if cinv else 'rise',
